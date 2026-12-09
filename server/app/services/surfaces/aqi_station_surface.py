@@ -32,7 +32,7 @@ from app.services.surfaces.heatmap_render import (
     layer_style,
     save_layers,
     sha256,
-    station_fade,
+    study_region_mask,
 )
 
 SERVER_ROOT = Path(__file__).resolve().parents[3]
@@ -48,6 +48,19 @@ MAX_DISTANCE_M = 15000.0     # beyond this the surface is NoData (no extrapolati
 MIN_STATIONS = 3             # minimum fresh CPCB-network stations for a city surface
 MIN_NEIGHBOURS = 2           # each pixel needs >=2 stations within MAX_DISTANCE_M
 MAX_AGE_HOURS = 48.0
+
+
+def aqi_region_coverage(valid: np.ndarray, transform) -> tuple[np.ndarray, dict]:
+    region = study_region_mask(valid.shape, transform)
+    supported = valid & region
+    total = int(region.sum())
+    count = int(supported.sum())
+    return supported, {
+        "study_region_pixels": total,
+        "supported_pixels": count,
+        "unsupported_pixels": total - count,
+        "supported_percent": round(100 * count / total, 2) if total else None,
+    }
 METHODOLOGY = "OpenAQ v3 CPCB-network stations → CPCB National AQI (2014) → IDW"
 
 # CPCB category colours (official AQI bulletin palette)
@@ -87,14 +100,25 @@ def eligible_stations(points: list[dict], now: datetime | None = None) -> tuple[
     for p in points:
         obs = p.get("observed_at")
         if isinstance(obs, str):
-            obs = datetime.fromisoformat(obs.replace("Z", "+00:00"))
-        if obs is None:
-            rejected.append({**_public(p), "reason": "no timestamp"})
+            try:
+                obs = datetime.fromisoformat(obs.replace("Z", "+00:00"))
+            except ValueError:
+                obs = None
+        if not isinstance(obs, datetime) or obs.tzinfo is None:
+            rejected.append({"station_id": p.get("station_id"), "reason": "missing or invalid timestamp"})
             continue
-        if obs.tzinfo is None:
-            obs = obs.replace(tzinfo=timezone.utc)
+        try:
+            lat, lon, aqi = float(p["lat"]), float(p["lon"]), float(p["aqi"])
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180 and 0 <= aqi <= 500):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            rejected.append({"station_id": p.get("station_id"), "reason": "invalid coordinates or AQI"})
+            continue
+        if p.get("station_id") is None:
+            rejected.append({"reason": "missing station ID"})
+            continue
         age_h = (now - obs).total_seconds() / 3600.0
-        if age_h < -0.25:
+        if age_h < 0:
             rejected.append({**_public(p), "reason": "future timestamp"})
         elif age_h > MAX_AGE_HOURS:
             rejected.append({**_public(p), "reason": f"stale ({age_h:.0f} h old)"})
@@ -104,7 +128,14 @@ def eligible_stations(points: list[dict], now: datetime | None = None) -> tuple[
             rejected.append({**_public(p), "reason": "CPCB AQI not computable"})
         else:
             ok.append({**p, "observed_at": obs, "age_hours": round(age_h, 2)})
-    return ok, rejected
+    unique = {}
+    for station in sorted(ok, key=lambda row: row["observed_at"], reverse=True):
+        identifier = str(station["station_id"])
+        if identifier in unique:
+            rejected.append({**_public(station), "reason": "duplicate station ID"})
+        else:
+            unique[identifier] = station
+    return list(unique.values()), rejected
 
 
 def _public(p: dict) -> dict:
@@ -278,12 +309,12 @@ def build_aqi_surface(station_points: list[dict], *, manifest_path: Path = MANIF
 
     valid = grid != NODATA
     from app.services.surfaces.heatmap_render import aqi_band_colours
-    spec = RenderSpec(metric="aqi", downsample=1, **aqi_band_colours(), **layer_style("aqi"))
-    out = render_heatmap(grid, valid, transform, spec,
-                         alpha_scale_fn=lambda shape, tr: station_fade(shape, tr, [_public(x) for x in stations]))
+    spec = RenderSpec(metric="aqi", mask_unsupported=True, **aqi_band_colours(), **layer_style("aqi"))
+    out = render_heatmap(grid, valid, transform, spec)
     names, sums = save_layers(out, out_dir, tif.stem)
 
-    vals = grid[valid]
+    supported, coverage = aqi_region_coverage(valid, transform)
+    vals = grid[supported]
     record = {
         **base,
         "generation_status": "generated",
@@ -300,7 +331,8 @@ def build_aqi_surface(station_points: list[dict], *, manifest_path: Path = MANIF
         "checksums": {"geotiff_sha256": sha256(tif), "png_sha256": sums["sharp"],
                       "sharp_png_sha256": sums["sharp"], "glow_png_sha256": sums["glow"],
                       "halo_png_sha256": sums["halo"]},
-        "mapbox_coordinates": mapbox_coordinates_for(transform, grid.shape),
+        "mapbox_coordinates": mapbox_coordinates_for(out["transform"], out["shape"]),
+        "coverage": coverage,
         "interpretation": "Interpolated CPCB AQI between real monitoring stations. Values between stations are "
                           "estimates (IDW), not measurements; pixels > 15 km from stations are NoData.",
         "nodata_value": NODATA,
@@ -309,7 +341,7 @@ def build_aqi_surface(station_points: list[dict], *, manifest_path: Path = MANIF
         "aqi_max": float(vals.max()) if vals.size else None,
         "aqi_mean": float(vals.mean()) if vals.size else None,
         "visualization": {"stops": legend_stops(spec), "palette": "CPCB official category colours (brightened)",
-                          "brightness": "full within 2 km of a station, dimmer with distance (estimate)",
+                          "brightness": "AQI colour without distance dimming; unsupported areas are transparent",
                           "legend": {"left_label": "GOOD · 0", "right_label": "SEVERE · 500",
                                      "range": {"min": 0, "max": 500}},
                           "study_region_clipped": True, "mask_applied_after_blur": True},
@@ -337,10 +369,19 @@ def reading_age(rec: dict) -> dict[str, Any] | None:
 
 
 def aqi_expired(rec: dict, max_age_h: float = 48.0) -> bool:
-    """The freshness rule applies when the layer is USED, not only when it is built: once even the
-    newest reading is older than 48 h the layer is no longer shown (regenerate it)."""
-    age = reading_age(rec)
-    return age is not None and age["newest_h"] > max_age_h
+    """An IDW raster is only current while all contributing readings are current."""
+    stations = rec.get("stations") or []
+    now = datetime.now(timezone.utc)
+    if not stations:
+        return True
+    for station in stations:
+        try:
+            observed = datetime.fromisoformat(station["observed_at"].replace("Z", "+00:00"))
+            if observed.tzinfo is None or not 0 <= (now - observed).total_seconds() <= max_age_h * 3600:
+                return True
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return True
+    return False
 
 
 def read_aqi_pixel(lon: float, lat: float, manifest_path: Path = MANIFEST_PATH) -> dict[str, Any]:

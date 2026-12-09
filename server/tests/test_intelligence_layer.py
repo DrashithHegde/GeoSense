@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,6 +47,15 @@ class HeatmapRendererTests(unittest.TestCase):
     def test_nodata_is_never_filled_far_from_valid_pixels(self):
         out = render_heatmap(self.values, self.valid, self.transform, self._spec())
         self.assertEqual(int(out["sharp"][:, :25][..., 3].max()), 0)
+
+    def test_aqi_render_keeps_unsupported_pixels_transparent_even_after_blur(self):
+        spec = replace(self._spec(), upsample=2, mask_unsupported=True)
+        self.valid[90:110, 75:85] = False
+        out = render_heatmap(self.values, self.valid, self.transform, spec)
+        unsupported = ~self.valid.repeat(2, axis=0).repeat(2, axis=1)
+        for layer in ("sharp", "glow", "halo"):
+            self.assertTrue(np.all(out[layer][unsupported, 3] == 0), layer)
+            self.assertGreater(out[layer][..., 3].max(), 0, layer)
 
     def test_normalized_smooth_preserves_constant_field(self):
         v = np.full((50, 50), 0.42, "float32")

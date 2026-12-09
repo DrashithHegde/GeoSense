@@ -51,15 +51,20 @@ def main() -> int:
                           "reason": f"only {len(fresh)} fresh station(s) this time (need {MIN_STATIONS})"}, indent=2))
         return 2
     record = build_aqi_surface(points)
+    coverage = record.get("coverage") or {}
     print(json.dumps({
         "status": record["generation_status"],
         "stations_fetched": fetched,
         "cpcb_aqi_failures": failures,
         "stations_eligible": record["audit"]["stations_eligible"],
+        "stations_rejected_after_cpcb": record["audit"]["stations_rejected"],
+        "source_timestamp": record.get("source_timestamp"),
+        "coverage": coverage,
+        "checksums": record.get("checksums"),
         "reason": record.get("reason"),
         "aqi_range": [record.get("aqi_min"), record.get("aqi_max")],
     }, indent=2, default=str))
-    return 0
+    return 0 if record["generation_status"] == "generated" and coverage.get("supported_pixels") else 2
 
 
 if __name__ == "__main__":

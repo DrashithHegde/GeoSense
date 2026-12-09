@@ -36,7 +36,6 @@ from app.services.surfaces.heatmap_render import (  # noqa: E402
     render_heatmap,
     layer_style,
     save_layers,
-    station_fade,
     study_region_mask,
 )
 
@@ -249,17 +248,19 @@ def _rerender_from_tif(manifest: dict, key: str, folder: str, spec: RenderSpec, 
     vis = dict(rec.get("visualization") or {})
     vis.update({"renderer": f"heatmap_render {RENDER_VERSION}", "stops": legend_stops(spec), "legend": legend,
                 "study_region_clipped": True, "mask_applied_after_blur": True})
+    if key == "aqi":
+        from app.services.surfaces.aqi_station_surface import aqi_region_coverage
+        _, rec["coverage"] = aqi_region_coverage(valid, transform)
+        vis["brightness"] = "AQI colour without distance dimming; unsupported areas are transparent"
     rec["visualization"] = vis
     return {"metric": key, "tif": tif.name, "png": w["names"]}
 
 
 def render_aqi(manifest: dict) -> dict:
     # Each CPCB category in its own official colour over its whole range (see aqi_band_colours).
-    spec = RenderSpec(metric="aqi", **aqi_band_colours(), **layer_style("aqi"))
-    stations = (manifest["surfaces"].get("aqi") or {}).get("stations") or []
+    spec = RenderSpec(metric="aqi", mask_unsupported=True, **aqi_band_colours(), **layer_style("aqi"))
     return _rerender_from_tif(manifest, "aqi", "aqi", spec,
-                              {"left_label": "GOOD · 0", "right_label": "SEVERE · 500", "range": {"min": 0, "max": 500}},
-                              alpha_scale_fn=lambda shape, tr: station_fade(shape, tr, stations))
+                                {"left_label": "GOOD · 0", "right_label": "SEVERE · 500", "range": {"min": 0, "max": 500}})
 
 
 def render_composite(manifest: dict) -> dict:

@@ -138,6 +138,7 @@ class RenderSpec:
     bloom_sigma: float = 4.0              # reach of that light, display px
     bloom_power: float = 1.5              # which values emit light: t**power (high values glow most)
     extra: dict[str, Any] = field(default_factory=dict)
+    mask_unsupported: bool = False
 
 
 # One look for every layer, matched to Water Health's glow (strong glow + wide halo), plus
@@ -334,12 +335,15 @@ def render_heatmap(
     alpha_scale_fn(shape, display_transform) -> array 0..1 optionally dims the display layers
     (e.g. AQI brightness by distance to stations). Values and colours are not changed."""
     u = max(1, int(spec.upsample))
+    strict_valid = None
     if u > 1:
         # display-only bilinear upsampling of a coarse grid (values between grid points are the
         # linear blend of their neighbours; nothing is added outside valid pixels)
         from scipy.ndimage import zoom
         filled = np.where(valid, values, 0.0).astype("float32")
         w0 = valid.astype("float32")
+        if spec.mask_unsupported:
+            strict_valid = valid.repeat(u, axis=0).repeat(u, axis=1)
         num = zoom(filled, u, order=1)
         den = zoom(w0, u, order=1)
         values = np.divide(num, den, out=np.zeros_like(num), where=den > 1e-6).astype("float32")
@@ -399,6 +403,9 @@ def render_heatmap(
 
     # 4) FINAL boundary mask (after blur) -> no bleed, no rectangle
     rm = region.astype("float32")
+    if spec.mask_unsupported:
+        _, mask_support = block_reduce_mean(values, strict_valid, f) if strict_valid is not None else (disp_vals, support)
+        rm *= mask_support > 0.5
     if alpha_scale_fn is not None:
         scale = alpha_scale_fn(shape, disp_transform)
         if scale is not None:
