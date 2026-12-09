@@ -46,6 +46,7 @@ env:
 
 jobs:
   ingest:
+    if: github.ref == 'refs/heads/durable-pipeline'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 360
@@ -106,7 +107,9 @@ jobs:
             export GEOSENSE_DATA_DIR="$RUNNER_TEMP/geosense-$city"
             if python scripts/run_azure_job.py --prepare --city "$city" "${args[@]}" &&
                python scripts/data_bundle.py pack --city "$city" --out "$RUNNER_TEMP/$city.tar.gz"; then
-              sha256sum "$RUNNER_TEMP/$city.tar.gz" >> "$GITHUB_STEP_SUMMARY"
+              archive="$RUNNER_TEMP/$city.tar.gz"
+              digest=$(sha256sum "$archive")
+              printf -- '- %s.tar.gz | %s bytes | SHA-256 `%s`\n' "$city" "$(stat -c %s "$archive")" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "- $city preparation failed" >> "$GITHUB_STEP_SUMMARY"
               failed=1
