@@ -57,7 +57,6 @@ export default function InsightPanel({ zone, pointAnalysis, cityLabel, explanati
   const isCompositeView = activeLayerId === "all";
   const activeLayerMeta = LAYER_META[activeLayerId] || LAYER_META.aqi;
   const focusKey = isCompositeView ? "composite" : activeLayerId;
-  const show = (layerId) => isCompositeView || activeLayerId === layerId;
   // Composite lists only the layers that have a value here; a single-layer view keeps its own line
   const showPoint = (layerId, v) => (isCompositeView ? v != null : activeLayerId === layerId);
   // Use the write-up only when it was made for this layer (a layer switch refetches it).

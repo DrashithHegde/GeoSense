@@ -3,10 +3,13 @@
 // Bottom-right technical telemetry & geospatial specs overlay
 // ─────────────────────────────────────────────────────────────────────────────
 
-export default function TelemetryOverlay({ coords = {} }) {
-    const lat = coords.lat || "20.5937";
-    const lng = coords.lng || "78.9629";
-
+export default function TelemetryOverlay({ surface }) {
+    const timestamp = surface?.source_period?.end || surface?.source_timestamp;
+    const date = timestamp?.replace(/^(\d{4})(\d{2})(\d{2})T/, "$1-$2-$3T").slice(0, 10);
+    const coverage = surface?.coverage?.supported_percent;
+    const label = surface?.status === "expired" ? "Expired" :
+        surface?.available === false || !surface ? "Unavailable" :
+        Number.isFinite(coverage) ? `Station coverage ${coverage}%` : "Available";
     return (
         <div
             style={{
@@ -29,14 +32,14 @@ export default function TelemetryOverlay({ coords = {} }) {
                     fontSize: "0.55rem",
                 }}
             >
-                RESOLUTION: 10M QUALITY: 8.7
+                {date ? `Source ${date}` : "Source date unavailable"}
             </div>
             <div
                 style={{
                     fontSize: "0.55rem",
                 }}
             >
-                COVERAGE: ACTIVE • CLOUD FREE
+                {label}
             </div>
         </div>
     );

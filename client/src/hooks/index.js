@@ -51,7 +51,7 @@ function styleReady(map) {
   if (map.style && typeof map.style._loaded === "boolean") return map.style._loaded;
   try {
     return !!map.getStyle();
-  } catch (_) {
+  } catch {
     return false;
   }
 }
@@ -76,7 +76,6 @@ const SELECTED_MUNI_HEIGHT = 800;
 const MUNI_SOURCE = "mmr-municipalities";
 const MUNI_EXTRUDE = "muni-extrusion";
 const MUNI_OUTLINE = "muni-outline";
-const MUNI_LABEL = "muni-label";
 const AQI_HALO_SOURCE = "aqi-halo";
 const AQI_HALO_LAYER = "aqi-halo-raster";
 const AQI_GLOW_SOURCE = "aqi-glow";
@@ -201,7 +200,7 @@ function shouldSkipFlyTo(map, targetCenter, targetZoom) {
       Math.abs(c.lat - targetCenter[1]) < CENTER_EPSILON &&
       Math.abs(map.getZoom() - targetZoom) < ZOOM_EPSILON
     );
-  } catch (_) {
+  } catch {
     return false;
   }
 }
@@ -269,7 +268,6 @@ export function useMapbox({
   lstSurface = null,
   waterHealthSurface = null,
   compositeSurface = null,
-  boundary = null,
   hotspots = null,
   markerPoint = null,
   onPointPending = null,
@@ -311,7 +309,7 @@ export function useMapbox({
   useEffect(() => {
     onPointAnalysisRef.current = onPointAnalysis;
     onPointPendingRef.current = onPointPending;
-  }, [onPointAnalysis]);
+  }, [onPointAnalysis, onPointPending]);
   useEffect(() => {
     activeLayersRef.current = activeLayers;
   }, [activeLayers]);
@@ -1242,12 +1240,6 @@ export function useMapbox({
           const muni = data.municipality || {};
           const cellMetrics = cell.metrics || {};
 
-          const pixelNdvi =
-            pixel.ndvi && !pixel.ndvi.nodata ? pixel.ndvi.value : null;
-          const pixelLstC =
-            pixel.lst && !pixel.lst.nodata ? pixel.lst.value_c : null;
-          const pixelAqi =
-            pixel.aqi && !pixel.aqi.nodata ? pixel.aqi.value : null;
           const pixelWater =
             pixel.water_health && !pixel.water_health.nodata
               ? pixel.water_health.value
@@ -1371,7 +1363,7 @@ export function useMapbox({
           if (iconImage && JSON.stringify(iconImage).includes("in-state")) {
             try {
               map.setLayoutProperty(layer.id, "icon-image", undefined);
-            } catch (_) {}
+            } catch { /* optional basemap layer */ }
           }
         });
       }
@@ -1512,7 +1504,7 @@ export function useMapbox({
       map.remove();
       mapRef.current = null;
     };
-  }, [containerRef]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [containerRef]);
 
   useEffect(() => {
     if (!activeCity) {
@@ -1547,7 +1539,7 @@ export function useMapbox({
       }, 200);
       return () => clearInterval(timer);
     }
-  }, [activeCity]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeCity]);
 
   useEffect(() => {
     const map = mapRef.current;

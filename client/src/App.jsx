@@ -503,7 +503,8 @@ export default function App() {
         <>
           <ClassificationHeader />
           <OrbitalPass recTime={recTime} />
-          <TelemetryOverlay coords={coords} />
+          <TelemetryOverlay surface={{ aqi: aqiSurfaceInfo, ndvi: ndviSurface, lst: lstSurface,
+            water_health: waterHealthSurface, composite: compositeSurface }[focusLayer]} />
         </>
       )}
 

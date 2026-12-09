@@ -27,7 +27,6 @@ export const LAYER_META = {
   water_health: { name: "Water Health", accent: "#2ec5ff", bad: "low" },
   aqi: { name: "AQI", accent: "#ffb347", bad: "high" },
 };
-const LAYER_ORDER = ["ndvi", "lst", "water_health", "aqi"];
 export const FOCUS_NAME = {
   composite: "ALL LAYERS",
   ndvi: "NDVI",
@@ -440,7 +439,7 @@ export function ModelLines({ models, focus }) {
   );
 }
 
-export default function AIInsightSection({ explanationData, loading, compact = true }) {
+export default function AIInsightSection({ explanationData, loading }) {
   if (loading || !explanationData) {
     return (
       <div style={{ color: "var(--text-dim)", fontSize: "0.8rem" }}>

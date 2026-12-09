@@ -3,7 +3,7 @@
 // Top-right orbital pass & time metadata overlay
 // ─────────────────────────────────────────────────────────────────────────────
 
-export default function OrbitalPass({ recTime }) {
+export default function OrbitalPass() {
     const now = new Date();
     const dateStr = now.toISOString().split("T")[0];
     const timeStr = now.toISOString().split("T")[1].slice(0, 8);

@@ -1,6 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { apiFetch, setApiCity } from "../utils/api";
 
+function aqiSurfaceKey(surface) {
+  return surface?.available ? surface.image_url : `off:${surface?.status}`;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // useGeoSenseData(activeCity)
 // Loads everything the map needs for one city: the study-region boundary, its municipalities,
@@ -22,8 +26,10 @@ export function useGeoSenseData(activeCity) {
   const [boundary, setBoundary] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const aqiKeyRef = useRef(null);
 
   useEffect(() => {
+    aqiKeyRef.current = null;
     // clear the previous city's layers first, so nothing from another city stays on screen
     setLiveMunicipalities([]);
     setAqiSurface(null);
@@ -54,7 +60,7 @@ export function useGeoSenseData(activeCity) {
       const started = Date.now();
       while (!cancelled && Date.now() - started < maxWaitMs) {
         try {
-          const r = await apiFetch(`/api/health?${q}`, { cache: "no-store" });
+          const r = await apiFetch(`/api/health?${q}`, { cache: "no-store", signal: AbortSignal.timeout(8000) });
           if (r) return true; // any HTTP answer means the server is up
         } catch {
           /* not up yet */
@@ -67,7 +73,9 @@ export function useGeoSenseData(activeCity) {
     // JSON of a layer endpoint; null when the city does not have that layer (404) or on error
     const getJson = async (path) => {
       try {
-        const res = await apiFetch(`${path}${path.includes("?") ? "&" : "?"}${q}`);
+        const res = await apiFetch(`${path}${path.includes("?") ? "&" : "?"}${q}`, {
+          signal: AbortSignal.timeout(15000),
+        });
         return res.ok ? await res.json() : null;
       } catch {
         return null;
@@ -91,6 +99,7 @@ export function useGeoSenseData(activeCity) {
         setBoundary(boundaryData);
         setLiveMunicipalities(Array.isArray(muniData) ? muniData : []);
         setAqiSurfaceInfo(aqi);
+        aqiKeyRef.current = aqiSurfaceKey(aqi);
         if (aqi?.available && aqi.image_url && Array.isArray(aqi.coordinates)) {
           setAqiSurface(aqi);
           setAqiSurfaceStatus("available");
@@ -123,9 +132,7 @@ export function useGeoSenseData(activeCity) {
   // The backend refreshes each city's AQI layer by itself (and the composite with it). Check every
   // 10 min, or every 30 s while a refresh is running, and swap in the new images when they change,
   // or hide the layer when its readings pass 48 h.
-  const aqiKeyRef = useRef(null);
   useEffect(() => {
-    aqiKeyRef.current = null;
     if (!activeCity) return undefined;
     let stop = false;
     let timer = null;
@@ -133,24 +140,30 @@ export function useGeoSenseData(activeCity) {
     const check = async () => {
       let next = 10 * 60 * 1000;
       try {
-        const r = await apiFetch(`/api/surfaces/aqi/latest?${q}`);
+        const r = await apiFetch(`/api/surfaces/aqi/latest?${q}`, {
+          cache: "no-store", signal: AbortSignal.timeout(15000),
+        });
         if (r.ok) {
           const s = await r.json();
           if (stop) return;
           if (s?.refresh?.running) next = 30 * 1000;
-          const key = s?.available ? s.image_url : `off:${s?.status}`;
+          const key = aqiSurfaceKey(s);
           if (aqiKeyRef.current !== null && key !== aqiKeyRef.current) {
             setAqiSurfaceInfo(s);
             if (s?.available && s.image_url && Array.isArray(s.coordinates)) {
               setAqiSurface(s);
               setAqiSurfaceStatus("available");
-              // the composite's air part was rebuilt from the new AQI
-              const c = await apiFetch(`/api/surfaces/composite/latest?${q}`);
-              if (c.ok && !stop) setCompositeSurface(await c.json());
             } else {
               setAqiSurface(null);
               setAqiSurfaceStatus("unavailable");
             }
+            setCompositeSurface(null);
+            const c = await apiFetch(`/api/surfaces/composite/latest?${q}`, {
+              cache: "no-store", signal: AbortSignal.timeout(15000),
+            });
+            const composite = c.ok ? await c.json() : null;
+            if (stop) return;
+            setCompositeSurface(composite);
           } else if (!s?.available) {
             setAqiSurfaceInfo(s); // keep the "expired / refreshing" message current
           }
