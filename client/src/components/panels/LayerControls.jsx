@@ -170,18 +170,20 @@ export default function LayerControls({
               <strong
                 style={{ display: "block", color: "#ffd3aa", fontWeight: 500 }}
               >
-                AQI surface unavailable
+                {aqiSurfaceInfo?.status === "expired" ? "AQI readings expired" : "AQI surface unavailable"}
               </strong>
               {aqiSurfaceStatus !== "unavailable"
                 ? "The AQI surface source could not be read."
                 : aqiSurfaceInfo?.status === "not_generated"
                   ? "This city's AQI layer has not been generated yet."
-                  : aqiSurfaceInfo?.reason ||
+                  : aqiSurfaceInfo?.status === "expired"
+                    ? "Current readings are unavailable. The last AQI surface is hidden."
+                    : aqiSurfaceInfo?.reason ||
                     "Not enough fresh CPCB-network stations for a real AQI surface."}
               {aqiSurfaceInfo?.audit?.stations_eligible != null && (
                 <span style={{ display: "block", marginTop: 4, opacity: 0.8 }}>
-                  Fresh stations: {aqiSurfaceInfo.audit.stations_eligible} /
-                  needed {aqiSurfaceInfo.audit.minimum_stations}
+                  Stations used in last build: {aqiSurfaceInfo.audit.stations_eligible} /
+                  minimum {aqiSurfaceInfo.audit.minimum_stations}
                 </span>
               )}
             </div>

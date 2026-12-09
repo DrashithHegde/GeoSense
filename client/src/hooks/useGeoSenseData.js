@@ -1,10 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { apiFetch, setApiCity } from "../utils/api";
 
-function aqiSurfaceKey(surface) {
-  return surface?.available ? surface.image_url : `off:${surface?.status}`;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // useGeoSenseData(activeCity)
 // Loads everything the map needs for one city: the study-region boundary, its municipalities,
@@ -26,10 +22,8 @@ export function useGeoSenseData(activeCity) {
   const [boundary, setBoundary] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
-  const aqiKeyRef = useRef(null);
 
   useEffect(() => {
-    aqiKeyRef.current = null;
     // clear the previous city's layers first, so nothing from another city stays on screen
     setLiveMunicipalities([]);
     setAqiSurface(null);
@@ -99,7 +93,6 @@ export function useGeoSenseData(activeCity) {
         setBoundary(boundaryData);
         setLiveMunicipalities(Array.isArray(muniData) ? muniData : []);
         setAqiSurfaceInfo(aqi);
-        aqiKeyRef.current = aqiSurfaceKey(aqi);
         if (aqi?.available && aqi.image_url && Array.isArray(aqi.coordinates)) {
           setAqiSurface(aqi);
           setAqiSurfaceStatus("available");
@@ -129,49 +122,53 @@ export function useGeoSenseData(activeCity) {
     };
   }, [activeCity]);
 
-  // The backend refreshes each city's AQI layer by itself (and the composite with it). Check every
-  // 10 min, or every 30 s while a refresh is running, and swap in the new images when they change,
-  // or hide the layer when its readings pass 48 h.
+  // A published bundle can change satellite layers independently of AQI.
   useEffect(() => {
-    if (!activeCity) return undefined;
+    if (!activeCity || loading) return undefined;
     let stop = false;
-    let timer = null;
+    let timer;
     const q = `city=${encodeURIComponent(activeCity)}`;
+    const surfaces = [
+      ["ndvi", setNdviSurface],
+      ["lst", setLstSurface],
+      ["water-health", setWaterHealthSurface],
+      ["composite", setCompositeSurface],
+    ];
+    const fetchSurface = (metric) => apiFetch(`/api/surfaces/${metric}/latest?${q}`, {
+      cache: "no-store", signal: AbortSignal.timeout(15000),
+    });
     const check = async () => {
       let next = 10 * 60 * 1000;
-      try {
-        const r = await apiFetch(`/api/surfaces/aqi/latest?${q}`, {
-          cache: "no-store", signal: AbortSignal.timeout(15000),
-        });
-        if (r.ok) {
-          const s = await r.json();
-          if (stop) return;
-          if (s?.refresh?.running) next = 30 * 1000;
-          const key = aqiSurfaceKey(s);
-          if (aqiKeyRef.current !== null && key !== aqiKeyRef.current) {
-            setAqiSurfaceInfo(s);
-            if (s?.available && s.image_url && Array.isArray(s.coordinates)) {
-              setAqiSurface(s);
-              setAqiSurfaceStatus("available");
-            } else {
-              setAqiSurface(null);
-              setAqiSurfaceStatus("unavailable");
-            }
-            setCompositeSurface(null);
-            const c = await apiFetch(`/api/surfaces/composite/latest?${q}`, {
-              cache: "no-store", signal: AbortSignal.timeout(15000),
-            });
-            const composite = c.ok ? await c.json() : null;
+      await Promise.allSettled([
+        (async () => {
+          try {
+            const response = await fetchSurface("aqi");
+            if (!response.ok) throw new Error("AQI unavailable");
+            const surface = await response.json();
             if (stop) return;
-            setCompositeSurface(composite);
-          } else if (!s?.available) {
-            setAqiSurfaceInfo(s); // keep the "expired / refreshing" message current
+            setAqiSurfaceInfo(surface);
+            const available = surface.available && surface.image_url && Array.isArray(surface.coordinates);
+            setAqiSurface((previous) => available ? (previous?.image_url === surface.image_url ? previous : surface) : null);
+            setAqiSurfaceStatus(available ? "available" : "unavailable");
+            if (surface.refresh?.running) next = 30 * 1000;
+          } catch {
+            if (stop) return;
+            setAqiSurfaceInfo(null);
+            setAqiSurface(null);
+            setAqiSurfaceStatus("error");
           }
-          aqiKeyRef.current = key;
-        }
-      } catch {
-        // backend not reachable right now: try again later
-      }
+        })(),
+        ...surfaces.map(async ([metric, setSurface]) => {
+          try {
+            const response = await fetchSurface(metric);
+            const surface = response.ok ? await response.json() : null;
+            if (stop) return;
+            setSurface((previous) => previous?.image_url === surface?.image_url ? previous : surface);
+          } catch {
+            if (!stop && metric === "composite") setSurface(null);
+          }
+        }),
+      ]);
       if (!stop) timer = setTimeout(check, next);
     };
     timer = setTimeout(check, 30 * 1000);
@@ -179,7 +176,7 @@ export function useGeoSenseData(activeCity) {
       stop = true;
       clearTimeout(timer);
     };
-  }, [activeCity]);
+  }, [activeCity, loading]);
 
   return {
     liveMunicipalities,

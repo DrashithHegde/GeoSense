@@ -1896,9 +1896,6 @@ function applyMunicipalityPaint(
         }
       });
     }
-    if (map.getPaintProperty("background", "background-color")) {
-      map.setPaintProperty("background", "background-color", "#000000");
-    }
   } else {
     const style = map.getStyle();
     if (style && style.layers) {
@@ -1919,9 +1916,12 @@ function applyMunicipalityPaint(
         }
       });
     }
-    if (map.getPaintProperty("background", "background-color")) {
-      map.setPaintProperty("background", "background-color", "#0b0f14");
+  }
+  for (const layer of map.getStyle()?.layers ?? []) {
+    if (layer.type === "background" && map.getLayer(layer.id)) {
+      map.setPaintProperty(layer.id, "background-color", isFLIRMode ? "#000000" : "#0b0f14");
     }
   }
+
 
 }
