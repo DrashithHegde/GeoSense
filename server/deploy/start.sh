@@ -8,7 +8,9 @@ cd /app
 PORT_VALUE="${PORT:-8000}"
 echo "GeoSense API startup: port=$PORT_VALUE migrate=${MIGRATE_ON_START:-1} warm_up=${WARM_UP:-1}"
 echo "GeoSense API startup: database_configured=$([ -n "${DATABASE_URL:-}" ] && echo yes || echo no)"
-if [ -n "$DATA_BUNDLE_URL" ]; then
+if [ "${REQUIRE_VERSIONED_BUNDLE:-0}" = "1" ]; then
+  python scripts/data_bundle.py fetch
+elif [ -n "$DATA_BUNDLE_URL" ] || [ -n "$AZURE_STORAGE_ACCOUNT_URL" ] || [ -n "$AZURE_STORAGE_CONNECTION_STRING" ]; then
   python scripts/data_bundle.py fetch || echo "WARNING: data bundle not fetched - layers without files will be reported as unavailable"
 fi
 if [ "${MIGRATE_ON_START:-1}" != "0" ]; then

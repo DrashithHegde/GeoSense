@@ -6,8 +6,8 @@ scripts/generate_aqi_station_surface.py --city <id> by hand (OpenAQ -> CPCB AQI 
 images), then that city's composite, whose air part comes from the AQI layer.
 
 Safety rules:
-* A failed refresh (no internet, OpenAQ down, too few fresh stations) never replaces a good layer;
-  the old one stays until it passes the 48 h rule (then it is hidden, see aqi_expired).
+* A failed refresh preserves the AQI artifact. Expired AQI is hidden, and a composite that
+  depends on unavailable air data can be rebuilt from its remaining valid components.
 * One refresh at a time (all cities share OpenAQ's rate limit); status per city is reported by
   /api/surfaces/aqi/latest?city=<id>.
 * Only cities whose layers have been generated (a surfaces manifest exists) are refreshed.
@@ -103,6 +103,7 @@ def refresh(reason: str = "manual", city_id: str | None = None) -> dict[str, Any
         if len(fresh) < MIN_STATIONS:
             # keep the layer we have; it is hidden by itself once it passes 48 h
             result = {"status": "kept_previous", "reason": f"only {len(fresh)} fresh station(s) this time"}
+            _rebuild_stale_composite(cid)
         else:
             rec = build_aqi_surface(points)
             result = {"status": rec["generation_status"], "stations": len(fresh), "fetched": fetched,
@@ -117,11 +118,23 @@ def refresh(reason: str = "manual", city_id: str | None = None) -> dict[str, Any
         st.update(last_error=str(exc), last_result={"status": "failed"})
         STATE.update(last_error=str(exc), last_result={"status": "failed"})
         logger.warning("AQI refresh %s (%s) failed, keeping the current layer: %s", cid, reason, exc)
+        _rebuild_stale_composite(cid)
         return {"status": "failed", "error": str(exc)}
     finally:
         st["running"] = False
         STATE["running"] = False
         _LOCK.release()
+
+
+def _rebuild_stale_composite(city_id: str) -> None:
+    from app.services.composite_v2 import composite_uses_stale_air
+
+    try:
+        surfaces = json.loads(_manifest_path(city_id).read_text(encoding="utf-8")).get("surfaces") or {}
+        if composite_uses_stale_air(surfaces):
+            _rebuild_composite()
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not check composite freshness for %s: %s", city_id, exc)
 
 
 def _rebuild_composite() -> None:

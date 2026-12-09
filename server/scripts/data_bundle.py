@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -58,10 +59,16 @@ def validate_archive(archive: Path) -> dict[str, Any]:
         raise ValueError(f"Archive missing or empty: {archive}")
     with tarfile.open(archive, "r:gz") as tar:
         members = list(_safe_members(tar))
-        names = {m.name for m in members if m.isfile()}
+        files = {m.name: m.size for m in members if m.isfile()}
+        if len(files) != sum(m.isfile() for m in members):
+            raise ValueError("Archive contains duplicate file paths")
+        names = set(files)
         if "bundle.json" not in names:
             raise ValueError("Archive missing bundle.json")
         meta = json.loads(tar.extractfile("bundle.json").read().decode("utf-8"))
+        declared = meta.get("files")
+        if declared is not None and declared != {name: size for name, size in files.items() if name != "bundle.json"}:
+            raise ValueError("Archive files differ from the bundle inventory")
         for cid in meta.get("cities") or []:
             candidates = [f"cities/{cid}/surfaces/manifest.json", f"{cid}/surfaces/manifest.json"]
             if cid == "mumbai":
@@ -72,6 +79,11 @@ def validate_archive(archive: Path) -> dict[str, Any]:
             mdata = json.loads(tar.extractfile(mpath).read().decode("utf-8"))
             if not isinstance(mdata.get("surfaces"), dict):
                 raise ValueError(f"Invalid manifest structure in {mpath}")
+            prefix = mpath.removesuffix("manifest.json")
+            actual = {Path(name).name for name, size in files.items() if name.startswith(prefix) and size}
+            missing = referenced_files(mdata) - actual
+            if missing:
+                raise ValueError(f"Missing or empty assets for {cid}: {', '.join(sorted(missing))}")
     return meta
 
 
@@ -79,6 +91,27 @@ def pack(out: Path, cities: list[str]) -> int:
     files: list[Path] = []
     for cid in cities:
         cf = _city_files(cid)
+        surface_dir = CITIES[cid].data_dir / "surfaces"
+        manifest = json.loads((surface_dir / "manifest.json").read_text(encoding="utf-8"))
+        verified = {}
+        for metric, record in manifest["surfaces"].items():
+            for key, expected in (record.get("checksums") or {}).items():
+                kind = key.removesuffix("_sha256")
+                name = record.get(f"{kind}_filename")
+                if not name:
+                    legacy = (record.get("files") or {}).get(kind)
+                    if legacy:
+                        name = f"{metric.replace('_', '-')}/{legacy}"
+                if not name:
+                    raise ValueError(f"Missing filename for {cid}/{metric}/{key}")
+                path = (surface_dir / name).resolve()
+                if not path.is_relative_to(surface_dir.resolve()):
+                    raise ValueError(f"Invalid artifact path for {cid}/{metric}/{key}")
+                if path not in verified:
+                    with path.open("rb") as stream:
+                        verified[path] = hashlib.file_digest(stream, "sha256").hexdigest()
+                if verified[path] != expected:
+                    raise ValueError(f"Artifact checksum mismatch for {cid}/{metric}/{key}")
         print(f"{CITIES[cid].name}: {len(cf)} files, {sum(f.stat().st_size for f in cf) / 1e6:.1f} MB")
         files += cf
     extra = DATA_ROOT / "rag" / "retrieval_eval.json"
@@ -118,7 +151,8 @@ def _blob_service():
     return None
 
 
-def publish_to_blob(archive: Path, *, container: str | None = None) -> dict[str, Any]:
+def publish_to_blob(archive: Path, *, container: str | None = None,
+                    expected_base_blob: str | None = None, expected_base_sha256: str | None = None) -> dict[str, Any]:
     """Validate `archive`, upload versioned blob + update latest/previous pointers in private Blob Storage."""
     meta = validate_archive(archive)
     container = container or os.getenv("AZURE_STORAGE_CONTAINER", "geosense")
@@ -127,27 +161,51 @@ def publish_to_blob(archive: Path, *, container: str | None = None) -> dict[str,
         raise RuntimeError("Set AZURE_STORAGE_ACCOUNT_URL or AZURE_STORAGE_CONNECTION_STRING to publish to Blob")
 
     cc = service.get_container_client(container)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    versioned_blob = f"bundles/geosense-data-{stamp}.tar.gz"
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    versioned_blob = f"bundles/geosense-data-{digest}.tar.gz"
 
     # Read current latest pointer before overwriting so we preserve rollback target
     prev_pointer = None
+    latest_client = cc.get_blob_client(LATEST_POINTER_BLOB)
+    latest_etag = None
     try:
-        prev_bytes = cc.get_blob_client(LATEST_POINTER_BLOB).download_blob().readall()
+        download = latest_client.download_blob()
+        prev_bytes = download.readall()
+        latest_etag = download.properties.etag
         prev_pointer = json.loads(prev_bytes.decode("utf-8"))
     except Exception:
+        if expected_base_blob:
+            raise RuntimeError("Cannot confirm the current production bundle pointer") from None
+    already_current = (prev_pointer or {}).get("blob") == versioned_blob and prev_pointer.get("sha256") == digest
+    if expected_base_blob and not already_current and ((prev_pointer or {}).get("blob") != expected_base_blob or
+                              (expected_base_sha256 and (prev_pointer or {}).get("sha256") != expected_base_sha256)):
+        raise RuntimeError("Production bundle changed since ingestion started")
+
+    from azure.core import MatchConditions
+    from azure.core.exceptions import ResourceExistsError
+
+    version = cc.get_blob_client(versioned_blob)
+    try:
+        with archive.open("rb") as stream:
+            version.upload_blob(stream, overwrite=False, metadata={"sha256": digest})
+    except ResourceExistsError:
         pass
+    props = version.get_blob_properties()
+    if props.size != archive.stat().st_size or (props.metadata or {}).get("sha256") != digest:
+        raise RuntimeError("Versioned blob does not match the staged archive")
+    if expected_base_blob:
+        # Blob metadata is supplied by the writer. Verify the stored bytes before
+        # advancing the pointer, including when resuming an interrupted upload.
+        remote_digest = hashlib.sha256()
+        for chunk in version.download_blob(etag=props.etag, match_condition=MatchConditions.IfNotModified).chunks():
+            remote_digest.update(chunk)
+        if remote_digest.hexdigest() != digest:
+            raise RuntimeError("Uploaded bundle checksum mismatch")
+    if already_current:
+        return prev_pointer
 
-    with archive.open("rb") as stream:
-        cc.get_blob_client(versioned_blob).upload_blob(stream, overwrite=True)
-
-    # Verify uploaded blob size matches
-    props = cc.get_blob_client(versioned_blob).get_blob_properties()
-    if props.size != archive.stat().st_size:
-        raise RuntimeError(f"Uploaded size mismatch: {props.size} != {archive.stat().st_size}")
-
-    if prev_pointer:
+    if prev_pointer and not expected_base_blob:
         cc.get_blob_client(PREVIOUS_POINTER_BLOB).upload_blob(
             json.dumps(prev_pointer, indent=2).encode("utf-8"), overwrite=True
         )
@@ -161,24 +219,35 @@ def publish_to_blob(archive: Path, *, container: str | None = None) -> dict[str,
         "cities": meta.get("cities"),
         "previous_blob": prev_pointer.get("blob") if prev_pointer else None,
     }
-    cc.get_blob_client(LATEST_POINTER_BLOB).upload_blob(
-        json.dumps(latest_pointer, indent=2).encode("utf-8"), overwrite=True
-    )
+    conditions = {}
+    if expected_base_blob:
+        conditions = {"etag": latest_etag, "match_condition": MatchConditions.IfNotModified}
+    latest_client.upload_blob(json.dumps(latest_pointer, indent=2).encode("utf-8"), overwrite=True, **conditions)
     # Keep canonical geosense-data.tar.gz in sync for SAS URL consumers
-    with archive.open("rb") as stream:
-        cc.get_blob_client(CANONICAL_BLOB).upload_blob(stream, overwrite=True)
+    if not expected_base_blob:
+        with archive.open("rb") as stream:
+            cc.get_blob_client(CANONICAL_BLOB).upload_blob(stream, overwrite=True)
 
     print(f"Published versioned bundle: {versioned_blob} ({props.size / 1e6:.1f} MB, sha256={digest[:12]}...)")
     return latest_pointer
 
 
-def rollback_blob(*, container: str | None = None, target_blob: str | None = None) -> dict[str, Any]:
+def rollback_blob(*, container: str | None = None, target_blob: str | None = None,
+                  target_sha256: str | None = None, expected_current_sha256: str | None = None) -> dict[str, Any]:
     """Restore bundles/latest.json and geosense-data.tar.gz to the previous valid bundle."""
     container = container or os.getenv("AZURE_STORAGE_CONTAINER", "geosense")
     service = _blob_service()
     if service is None:
         raise RuntimeError("Set AZURE_STORAGE_ACCOUNT_URL or AZURE_STORAGE_CONNECTION_STRING")
     cc = service.get_container_client(container)
+    if expected_current_sha256:
+        if not target_blob or not target_sha256:
+            raise ValueError("Guarded rollback requires an explicit target blob and checksum")
+        latest = cc.get_blob_client(LATEST_POINTER_BLOB)
+        current = latest.download_blob()
+        pointer = json.loads(current.readall())
+        if pointer.get("sha256") != expected_current_sha256:
+            raise RuntimeError("Production bundle changed before rollback")
 
     if target_blob:
         restore_meta = {"blob": target_blob, "rolled_back_at": datetime.now(timezone.utc).isoformat()}
@@ -193,6 +262,17 @@ def rollback_blob(*, container: str | None = None, target_blob: str | None = Non
         with tmp_path.open("wb") as f:
             cc.get_blob_client(blob_name).download_blob().readinto(f)
         validate_archive(tmp_path)
+        if expected_current_sha256:
+            from azure.core import MatchConditions
+            with tmp_path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != target_sha256:
+                raise ValueError("Rollback archive checksum mismatch")
+            restore_meta.update(sha256=digest, size_bytes=tmp_path.stat().st_size,
+                                previous_blob=pointer.get("blob"))
+            latest.upload_blob(json.dumps(restore_meta).encode("utf-8"), overwrite=True,
+                               etag=current.properties.etag, match_condition=MatchConditions.IfNotModified)
+            return restore_meta
         cc.get_blob_client(LATEST_POINTER_BLOB).upload_blob(
             json.dumps(restore_meta, indent=2).encode("utf-8"), overwrite=True
         )
@@ -213,23 +293,30 @@ def _safe_members(tar: tarfile.TarFile):
 
 def _extract_validated(path: Path, source_label: str, extra_marker: dict[str, Any] | None = None) -> dict[str, Any]:
     meta = validate_archive(path)
-    with tarfile.open(path, "r:gz") as tar:
-        members = list(_safe_members(tar))
-        try:
-            tar.extractall(DATA_ROOT, members=members, filter="data")
-        except TypeError:
-            tar.extractall(DATA_ROOT, members=members)
-    marker = {
-        "source": source_label,
-        "created_at": meta.get("created_at"),
-        "cities": meta.get("cities"),
-        **(extra_marker or {}),
-    }
-    MARKER.write_text(json.dumps(marker, indent=2), encoding="utf-8")
+    DATA_ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".bundle-stage-", dir=DATA_ROOT) as tmp:
+        staged = Path(tmp)
+        with tarfile.open(path, "r:gz") as tar:
+            tar.extractall(staged, members=list(_safe_members(tar)), filter="data")
+        files = sorted((p for p in staged.rglob("*") if p.is_file()), key=lambda p: p.name == "manifest.json")
+        MARKER.unlink(missing_ok=True)
+        for file in files:
+            dest = DATA_ROOT / file.relative_to(staged)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            file.replace(dest)
+        marker = {
+            "source": source_label,
+            "created_at": meta.get("created_at"),
+            "cities": meta.get("cities"),
+            **(extra_marker or {}),
+        }
+        marker_path = staged / ".marker"
+        marker_path.write_text(json.dumps(marker, indent=2), encoding="utf-8")
+        marker_path.replace(MARKER)
     return meta
 
 
-def _fetch_from_blob(force: bool) -> bool:
+def _fetch_from_blob(force: bool, *, expected_sha256: str | None = None, require_pointer: bool = False) -> bool:
     service = _blob_service()
     if service is None:
         return False
@@ -241,7 +328,14 @@ def _fetch_from_blob(force: bool) -> bool:
         pointer = json.loads(cc.get_blob_client(LATEST_POINTER_BLOB).download_blob().readall().decode("utf-8"))
         blob_name = pointer.get("blob") or CANONICAL_BLOB
     except Exception:
-        pass
+        if expected_sha256 or require_pointer:
+            raise RuntimeError("Cannot read the current bundle pointer") from None
+    if (require_pointer or expected_sha256) and not (
+        blob_name.startswith("bundles/") and re.fullmatch(r"[a-f0-9]{64}", pointer.get("sha256") or "")
+    ):
+        raise ValueError("Private bundle pointer must name a versioned archive with a checksum")
+    if expected_sha256 and pointer.get("sha256") != expected_sha256:
+        raise ValueError("Requested checksum differs from the current bundle pointer")
 
     if MARKER.exists() and not force:
         try:
@@ -273,6 +367,11 @@ def _fetch_from_blob(force: bool) -> bool:
 
 def fetch(urls: list[str], force: bool = False) -> int:
     import requests
+
+    if os.getenv("REQUIRE_VERSIONED_BUNDLE") == "1":
+        if not _fetch_from_blob(force, require_pointer=True):
+            raise RuntimeError("Required private Blob configuration unavailable")
+        return 0
 
     # 1. Prefer private Azure Blob Storage via Managed Identity when configured
     if os.getenv("AZURE_STORAGE_ACCOUNT_URL", "").strip() or os.getenv("AZURE_STORAGE_CONNECTION_STRING", "").strip():
@@ -325,6 +424,8 @@ def main() -> int:
 
     rb = sub.add_parser("rollback")
     rb.add_argument("--blob", default=None)
+    rb.add_argument("--sha256")
+    rb.add_argument("--expected-current-sha256")
 
     f = sub.add_parser("fetch")
     f.add_argument("--url", action="append")
@@ -342,7 +443,10 @@ def main() -> int:
         publish_to_blob(a.out)
         return 0
     if a.cmd == "rollback":
-        rollback_blob(target_blob=a.blob)
+        if bool(a.sha256) != bool(a.expected_current_sha256):
+            rb.error("Use both checksum arguments for guarded rollback")
+        rollback_blob(target_blob=a.blob, target_sha256=a.sha256,
+                      expected_current_sha256=a.expected_current_sha256)
         return 0
     urls = a.url or [u.strip() for u in os.getenv("DATA_BUNDLE_URL", "").split(",") if u.strip()]
     return fetch(urls, a.force)

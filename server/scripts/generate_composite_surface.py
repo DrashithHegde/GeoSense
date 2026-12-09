@@ -46,7 +46,10 @@ def _read_on(path: Path, ref) -> np.ndarray:
     with rasterio.open(path) as src, WarpedVRT(src, crs=ref.crs, transform=ref.transform, width=ref.width,
                                                height=ref.height, resampling=Resampling.average,
                                                src_nodata=src.nodata, nodata=np.nan) as vrt:
-        return vrt.read(1).astype("float32")
+        values = vrt.read(1).astype("float32")
+        if not np.isfinite(values).any():
+            raise ValueError(f"No aligned valid pixels from {path.name}")
+        return values
 
 
 def main() -> int:
@@ -55,6 +58,35 @@ def main() -> int:
 
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     S = manifest["surfaces"]
+    from app.services.ml.cell_features import current_aqi_record
+    air_record = current_aqi_record(S)
+    if air_record:
+        from scripts.run_azure_job import _require_fresh_aqi
+        _require_fresh_aqi(air_record)
+    dependencies = {}
+    for key in ("lst", "ndvi", "water_health", "aqi"):
+        rec = air_record if key == "aqi" else S.get(key)
+        # The LST exporter uses a checksummed files record without a status field.
+        if not rec or rec.get("generation_status", "generated" if key == "lst" else None) != "generated":
+            if key in ("lst", "ndvi"):
+                raise ValueError(f"Composite requires a generated {key} surface")
+            continue
+        path = _tif(rec, key.replace("_", "-"))
+        digest = sha256(path)
+        if digest != (rec.get("checksums") or {}).get("geotiff_sha256"):
+            raise ValueError(f"Composite input checksum mismatch for {key}")
+        dependencies[key] = {"file": path.name, "sha256": digest,
+                             "source_timestamp": rec.get("source_timestamp") or (rec.get("source_period") or {}).get("end"),
+                             "generated_at": rec.get("generated_at")}
+    previous = S.get("composite") or {}
+    if previous.get("input_versions") == dependencies and previous.get("version") == 2:
+        kinds = ("geotiff", "components", "sharp_png", "glow_png", "halo_png")
+        if all(previous.get(f"{kind}_filename") and
+               (DATA / previous[f"{kind}_filename"]).is_file() and
+               sha256(DATA / previous[f"{kind}_filename"]) == previous["checksums"].get(f"{kind}_sha256")
+               for kind in kinds):
+            print("Composite dependencies and output checksums match; reusing the existing surface.")
+            return 0
     lst_path = _tif(S["lst"], "lst")
     with rasterio.open(lst_path) as ref:
         lst = ref.read(1).astype("float32")
@@ -65,14 +97,17 @@ def main() -> int:
         if (S.get("water_health") or {}).get("generation_status") == "generated":
             wh = _read_on(_tif(S["water_health"], "water-health"), ref)
         aqi = None
-        from app.services.surfaces.aqi_station_surface import aqi_expired
-        if (S.get("aqi") or {}).get("generation_status") == "generated" and not aqi_expired(S["aqi"]):
-            aqi = _read_on(DATA / S["aqi"]["geotiff_filename"], ref)   # expired AQI (> 48 h) is left out
+        if "aqi" in dependencies:
+            air_path = _tif(air_record, "aqi")
+            if air_path.is_file():
+                aqi = _read_on(air_path, ref)
 
     region = study_region_mask(lst.shape, transform)
     comps = compute_components(lst, ndvi, wh, aqi, region)
     score_nan, cover = combine(comps)
     valid = np.isfinite(score_nan) & region
+    if not valid.any():
+        raise ValueError("Composite has no supported pixels in the study region")
     score = np.where(valid, score_nan, NODATA).astype("float32")
     used = [k for k in COMPONENTS if np.isfinite(comps[k][region]).any()]
     sens = sensitivity(comps)
@@ -110,13 +145,15 @@ def main() -> int:
         "sharp_png_filename": f"composite/{names['sharp']}",
         "glow_png_filename": f"composite/{names['glow']}",
         "halo_png_filename": f"composite/{names['halo']}",
-        "checksums": {"geotiff_sha256": sha256(tif), "sharp_png_sha256": sums["sharp"],
+        "checksums": {"geotiff_sha256": sha256(tif), "components_sha256": sha256(comp_tif), "sharp_png_sha256": sums["sharp"],
                       "glow_png_sha256": sums["glow"], "halo_png_sha256": sums["halo"]},
         "mapbox_coordinates": mapbox_coordinates_for(out["transform"], out["shape"]),
         "components_filename": f"composite/{comp_tif.name}",
         "components": list(COMPONENTS),
         "version": 2,
         "inputs_used": used,
+        "input_versions": dependencies,
+        "air_source_timestamp": air_record.get("source_timestamp") if "air" in used else None,
         "weights": weights,
         "weights_note": "Documented expert weights, renormalised per pixel over the components present.",
         "min_components": MIN_COMPONENTS,

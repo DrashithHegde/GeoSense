@@ -14,12 +14,27 @@ def _rec(*hours_ago):
 
 
 class AqiFreshnessAtUseTests(unittest.TestCase):
-    def test_layer_expires_when_even_the_newest_reading_is_over_48h(self):
-        self.assertFalse(aqi_expired(_rec(2, 20, 60)))      # newest 2 h -> still shown
+    def test_layer_expires_when_any_contributing_reading_is_over_48h(self):
+        self.assertFalse(aqi_expired(_rec(2, 20, 40)))
+        self.assertTrue(aqi_expired(_rec(2, 20, 60)))       # an expired contributor invalidates the raster
         self.assertTrue(aqi_expired(_rec(49, 60, 75)))      # all older than 48 h -> hidden
-        self.assertFalse(aqi_expired({"stations": []}))     # nothing to judge -> not expired
+        self.assertTrue(aqi_expired({"stations": []}))     # missing provenance cannot prove freshness
+        self.assertTrue(aqi_expired({"stations": _rec(2)["stations"] + [{}]}))
+        self.assertTrue(aqi_expired(_rec(2, -1)))
         age = reading_age(_rec(3, 8, 19))
         self.assertEqual((round(age["newest_h"]), round(age["median_h"]), round(age["oldest_h"])), (3, 8, 19))
+
+    def test_composite_rejects_expired_or_superseded_air(self):
+        from app.services.composite_v2 import composite_uses_stale_air
+
+        surface = {"inputs_used": ["heat", "surface", "air"], "air_source_timestamp": "input-a"}
+        aqi = {**_rec(2, 55), "generation_status": "generated", "source_timestamp": "input-a"}
+        self.assertTrue(composite_uses_stale_air({"composite": surface, "aqi": aqi}))
+        aqi.update(_rec(2, 20))
+        self.assertFalse(composite_uses_stale_air({"composite": surface, "aqi": aqi}))
+        aqi["source_timestamp"] = "input-b"
+        self.assertTrue(composite_uses_stale_air({"composite": surface, "aqi": aqi}))
+        self.assertFalse(composite_uses_stale_air({"composite": {"inputs_used": ["heat", "surface"]}}))
 
 
 class _Req:

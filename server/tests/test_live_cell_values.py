@@ -2,6 +2,7 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -36,7 +37,8 @@ class LiveCellValuesTests(unittest.TestCase):
         self.manifest = {"surfaces": {
             "ndvi": {"generation_status": "generated", "files": {"geotiff": "n.tif"}},
             "lst": {"generation_status": "generated", "files": {"geotiff": "l.tif"}},
-            "aqi": {"generation_status": "generated", "geotiff_filename": "aqi/a.tif", "generated_at": "now"},
+            "aqi": {"generation_status": "generated", "geotiff_filename": "aqi/a.tif",
+                    "stations": [{"observed_at": datetime.now(timezone.utc).isoformat()}]},
             "water_health": {"generation_status": "generated", "files": {"geotiff": "w.tif"}},
         }}
         (self.root / "manifest.json").write_text(json.dumps(self.manifest))
@@ -68,6 +70,18 @@ class LiveCellValuesTests(unittest.TestCase):
         lon2 = W + 5 * PX
         out2 = cf.live_cell_values(box(lon2 - 0.0014, lat - 0.0014, lon2 + 0.0014, lat + 0.0014), (lon2, lat))
         self.assertIsNone(out2["lst"])
+
+    def test_expired_aqi_is_excluded_from_live_and_batch_features(self):
+        self.manifest["surfaces"]["aqi"]["stations"][0]["observed_at"] = (
+            datetime.now(timezone.utc) - timedelta(days=3)
+        ).isoformat()
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest))
+        lon, lat = W + 20 * PX, N - 20 * PX
+        geom = box(lon - 0.0014, lat - 0.0014, lon + 0.0014, lat + 0.0014)
+        self.assertIsNone(cf.live_cell_values(geom, (lon, lat))["aqi"])
+        rows, sources = cf.compute_cell_features([cf.Cell(1, "test", None, geom, lon, lat)])
+        self.assertIsNone(rows[0].get("aqi_idw"))
+        self.assertNotIn("aqi", sources)
 
 
 if __name__ == "__main__":

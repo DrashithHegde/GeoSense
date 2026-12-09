@@ -58,6 +58,18 @@ def _manifest() -> dict:
     return json.loads(MANIFEST.read_text(encoding="utf-8"))["surfaces"]
 
 
+def current_aqi_record(surfaces: dict) -> dict:
+    """Use only generated AQI with traceable, unexpired station observations."""
+    from app.services.surfaces.aqi_station_surface import aqi_expired
+
+    record = surfaces.get("aqi") or {}
+    if record.get("generation_status") != "generated":
+        return {}
+    if aqi_expired(record):
+        return {}
+    return record
+
+
 def _tif(rec: dict, folder: str) -> Path | None:
     if not rec or rec.get("generation_status") in ("insufficient_coverage", "not_generated"):
         return None
@@ -195,8 +207,8 @@ def compute_cell_features(cells: list[Cell]) -> tuple[list[dict], dict]:
         ds.close()
 
     # ── AQI (OpenAQ CPCB IDW) — only if a real station surface exists ──
-    p = _tif(S.get("aqi"), "aqi")
-    if p and S["aqi"].get("generation_status") == "generated":
+    p = _tif(S.get("aqi"), "aqi") if current_aqi_record(S) else None
+    if p:
         ds, a, v = _read(p)
         lab = _labels(cells, ds)
         # coarse grid: centroid fallback where a cell has no pixel centre inside it
@@ -208,7 +220,8 @@ def compute_cell_features(cells: list[Cell]) -> tuple[list[dict], dict]:
 
     # ── Composite v2 components (30 m) → per-cell component means + decomposable cell score ──
     rec = S.get("composite") or {}
-    cp = SURFACE_ROOT / rec["components_filename"] if rec.get("components_filename") else None
+    from app.services.composite_v2 import composite_uses_stale_air
+    cp = SURFACE_ROOT / rec["components_filename"] if rec.get("components_filename") and not composite_uses_stale_air(S) else None
     if cp and cp.exists():
         from app.services.composite_v2 import COMPONENTS
         ds = rasterio.open(cp)
@@ -373,8 +386,7 @@ def live_cell_values(geom, centroid: tuple[float, float]) -> dict[str, Any]:
         out["water_health_score"] = round(st[0], 4) if st and st[1] >= MIN_WATER_PIXELS else None
         out["files"]["water_health"] = p.name
     p = _tif(S.get("aqi"), "aqi")
-    from app.services.surfaces.aqi_station_surface import aqi_expired
-    if p and (S.get("aqi") or {}).get("generation_status") == "generated" and not aqi_expired(S["aqi"]):
+    if p and current_aqi_record(S):
         st = _cell_window_stats(p, geom)
         if st and st[1] > 0:
             out["aqi"] = int(round(st[0]))
@@ -383,7 +395,8 @@ def live_cell_values(geom, centroid: tuple[float, float]) -> dict[str, Any]:
             out["aqi"] = None if v is None else int(round(v))
         out["files"]["aqi"] = p.name
         out["aqi_generated_at"] = S["aqi"].get("generated_at")
-    rec = S.get("composite") or {}
+    from app.services.composite_v2 import composite_uses_stale_air
+    rec = {} if composite_uses_stale_air(S) else (S.get("composite") or {})
     cp = SURFACE_ROOT / rec["components_filename"] if rec.get("components_filename") else None
     if cp and cp.exists():
         from app.services.composite_v2 import COMPONENTS, WEIGHTS, contributions

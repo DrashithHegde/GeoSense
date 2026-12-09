@@ -42,6 +42,30 @@ CITATION = ("OECD/JRC (2008). Handbook on Constructing Composite Indicators: Met
             "OECD Publishing, Paris.")
 
 
+def composite_uses_stale_air(surfaces: dict) -> bool:
+    """Guard cached composites against expired or superseded station inputs."""
+    from app.services.surfaces.aqi_station_surface import aqi_expired
+
+    composite = surfaces.get("composite") or {}
+    if "air" not in (composite.get("inputs_used") or []):
+        return False
+    aqi = surfaces.get("aqi") or {}
+    if aqi.get("generation_status") != "generated" or aqi_expired(aqi):
+        return True
+    recorded = composite.get("air_source_timestamp")
+    if recorded:
+        return recorded != aqi.get("source_timestamp")
+    # Older manifests store generation dates but lack the specific air input reference.
+    from datetime import datetime
+
+    try:
+        created = datetime.fromisoformat(composite["generated_at"].replace("Z", "+00:00"))
+        aqi_created = datetime.fromisoformat(aqi["generated_at"].replace("Z", "+00:00"))
+        return created < aqi_created
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return True
+
+
 def compute_components(lst: np.ndarray, ndvi: np.ndarray, wh: np.ndarray | None, aqi: np.ndarray | None,
                        region: np.ndarray) -> dict[str, Any]:
     """All inputs on one grid; NaN = missing. Returns scaled components (NaN where missing)."""
