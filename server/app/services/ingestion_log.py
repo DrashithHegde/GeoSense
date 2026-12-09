@@ -98,7 +98,6 @@ def recent_runs(db, city: str, limit: int = 10) -> list[dict[str, Any]]:
                 "source_timestamp": r["source_timestamp"].isoformat() if r["source_timestamp"] else None,
                 "records_processed": r["records_processed"],
                 "bundle_blob": r["bundle_blob"],
-                "error_message": r["error_message"],
             }
             for r in rows
         ]

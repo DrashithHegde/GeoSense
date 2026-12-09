@@ -1,5 +1,6 @@
 import logging
 import mimetypes
+from time import perf_counter
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI
@@ -88,7 +89,16 @@ for _cid, _city in CITIES.items():
 async def cache_surface_images(request, call_next):
     """Map images never change under the same name (new runs get new timestamped files and a
     ?v=<sha256> stamp), so the browser may keep them for a day instead of re-downloading them."""
-    response = await call_next(request)
+    started = perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.error("request_failed method=%s elapsed_ms=%.1f", request.method, (perf_counter() - started) * 1000)
+        raise
+    if request.url.path.startswith("/api/"):
+        route = getattr(request.scope.get("route"), "path", "unmatched")
+        logger.info("request method=%s route=%s status=%s elapsed_ms=%.1f", request.method,
+                    route, response.status_code, (perf_counter() - started) * 1000)
     if request.url.path.startswith("/surface-assets/") and response.status_code == 200:
         response.headers["Cache-Control"] = "public, max-age=86400"
     return response
@@ -114,13 +124,23 @@ def verify_database_connection() -> None:
 
 
 @app.on_event("startup")
-def start_aqi_auto_refresh() -> None:
-    """Rebuild each city's AQI layer when it is more than 6 h old, at start-up and every 3 h after."""
-    try:
-        from app.services.surfaces.aqi_refresh import start_background
-        start_background()
-    except Exception as exc:          # never block the server from starting
-        logger.warning("AQI auto-refresh not started: %s", exc)
+def verify_required_rag_index() -> None:
+    from app.core.config import get_settings
+
+    required = get_settings().rag_required_passages
+    if required:
+        from app.database import engine
+        from app.services.rag.corpus import CorpusUnavailable
+        from app.services.rag.embedder import get_embedder
+        from app.services.rag.readiness import verify_document_index
+
+        try:
+            info = verify_document_index(engine, get_embedder(), required)
+        except CorpusUnavailable as exc:
+            logger.error("Required RAG index failed readiness check (%s)", exc)
+            raise RuntimeError(f"Required RAG index is unavailable ({exc})") from None
+        logger.info("RAG index ready with %s passages, %s %s-dimensional vectors",
+                    info["passages"], info["embedder"], info["dim"])
 
 
 @app.on_event("startup")

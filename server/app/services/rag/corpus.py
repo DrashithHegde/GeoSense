@@ -198,6 +198,10 @@ def load_passages(path: Path = PASSAGES) -> list[dict[str, Any]]:
     return _passages_from_db()
 
 
+class CorpusUnavailable(RuntimeError):
+    """The configured document corpus could not be loaded."""
+
+
 def _passages_from_db() -> list[dict[str, Any]]:
     try:
         from sqlalchemy import text

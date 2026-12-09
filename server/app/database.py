@@ -31,6 +31,8 @@ engine: Engine = create_engine(
     pool_pre_ping=True,
     pool_size=5,
     max_overflow=5,
+    pool_timeout=8,
+    connect_args={"connect_timeout": 5},
     pool_recycle=1800,          # hosted databases close idle connections
     future=True,
 )

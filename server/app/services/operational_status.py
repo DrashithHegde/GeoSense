@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import text
@@ -16,13 +17,35 @@ def _layers() -> dict[str, Any]:
     try:
         s = json.loads(MANIFEST.read_text(encoding="utf-8")).get("surfaces") or {}
     except Exception:
-        return {k: {"status": "not_generated"} for k in LAYERS}
+        status = "invalid_manifest" if MANIFEST.exists() else "not_generated"
+        return {k: {"status": status} for k in LAYERS}
+    from app.services.composite_v2 import composite_uses_stale_air
+    from app.services.surfaces.aqi_station_surface import aqi_expired
+
     out = {}
     for k in LAYERS:
         r = s.get(k) or {}
         out[k] = {"status": r.get("generation_status") or ("generated" if r else "not_generated"),
                   "generated_at": r.get("generated_at"),
-                  "period": r.get("source_period") or None}
+                  "valid_pixels": r.get("valid_pixels"),
+                  "nodata_pixels": r.get("nodata_pixels"),
+                  "coverage": r.get("coverage"),
+                  "image_count": r.get("image_count"),
+                  "station_count": len(r.get("stations") or []) if k == "aqi" else None,
+                  "period": r.get("source_period") or None,
+                  "source_timestamp": r.get("source_timestamp") or r.get("timestamp")}
+        stamp = out[k]["source_timestamp"] or (r.get("source_period") or {}).get("end")
+        try:
+            observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            if observed.tzinfo is None:
+                observed = observed.replace(tzinfo=timezone.utc)
+            out[k]["source_age_hours"] = round((datetime.now(timezone.utc) - observed).total_seconds() / 3600, 1)
+        except (AttributeError, TypeError, ValueError):
+            out[k]["source_age_hours"] = None
+        if k == "aqi" and out[k]["status"] == "generated":
+            out[k]["status"] = "expired" if aqi_expired(r) else "fresh"
+        if k == "composite" and r and composite_uses_stale_air(s):
+            out[k]["status"] = "stale_dependency"
     return out
 
 
@@ -48,6 +71,15 @@ def get_operational_status(db) -> dict[str, Any]:
     """), p).mappings().all()
     seasons = db.execute(text("SELECT count(*) FROM history_seasons WHERE city = :city"), p).scalar() or 0
     from app.services.ingestion_log import recent_runs
+    runs = recent_runs(db, city.id, limit=10)
+    from scripts.data_bundle import MARKER
+    try:
+        loaded = json.loads(MARKER.read_text(encoding="utf-8"))
+        bundle = {"status": "loaded", "blob": loaded.get("blob"), "sha256": loaded.get("sha256")}
+    except FileNotFoundError:
+        bundle = {"status": "no_marker"}
+    except (OSError, ValueError):
+        bundle = {"status": "marker_unreadable"}
     return {
         "city": city.id,
         "cells": int(cells),
@@ -59,7 +91,8 @@ def get_operational_status(db) -> dict[str, Any]:
         "history_seasons": int(seasons),
         "xgboost": _xgboost_status(),
         "aqi_auto_refresh": _aqi_refresh_status(),
-        "recent_ingestion_runs": recent_runs(db, city.id, limit=10),
+        "loaded_bundle": bundle,
+        "recent_ingestion_runs": runs,
     }
 
 
@@ -78,5 +111,5 @@ def _xgboost_status() -> dict[str, Any]:
 def _aqi_refresh_status() -> dict[str, Any]:
     from app.services.surfaces import aqi_refresh
     st = aqi_refresh.state()
-    return {"enabled": aqi_refresh.enabled(), "layer_age_hours": aqi_refresh.layer_age_hours(),
+    return {"enabled": False, "orchestrator": "github_actions", "layer_age_hours": aqi_refresh.layer_age_hours(),
             "running": st["running"], "last_attempt": st["last_attempt"], "last_result": st["last_result"]}

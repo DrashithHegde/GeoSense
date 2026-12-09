@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -36,6 +37,7 @@ class Settings(BaseSettings):
     # summary = AI writes only a short, checked plain-words summary + answers Ask GeoSense
     # off     = no AI calls at all (evidence write-up and knowledge-base answers only)
     ai_mode: str = "summary"
+    rag_required_passages: int = Field(default=0, ge=0)
     # place names for clicked points (reverse geocoding); the frontend's token is reused
     mapbox_token: str | None = None
     vite_mapbox_token: str | None = None

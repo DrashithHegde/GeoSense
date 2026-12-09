@@ -24,6 +24,10 @@ def _vec_literal(v: np.ndarray) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in v.tolist()) + "]"
 
 
+def valid_query_vector(vector: np.ndarray, dim: int) -> bool:
+    return vector.shape == (dim,) and bool(np.isfinite(vector).all()) and bool(np.any(vector))
+
+
 class PgVectorStore:
     kind = "pgvector (HNSW, cosine)"
 
@@ -88,11 +92,20 @@ class PgVectorStore:
         except Exception:
             return None
 
-    def search(self, qvec: np.ndarray, k: int = 50) -> dict[str, float]:
+    def search(self, qvec: np.ndarray, k: int = 50, kind: str | None = None) -> dict[str, float]:
         with self.engine.connect() as c:
-            rows = c.execute(text("SELECT id, 1 - (embedding <=> CAST(:q AS vector)) AS cos FROM rag_items "
-                                  "ORDER BY embedding <=> CAST(:q AS vector) LIMIT :k"),
-                             {"q": _vec_literal(qvec), "k": k}).all()
+            # HNSW defaults to 40 candidates, below the hybrid ranker's 60.
+            c.execute(text("SELECT set_config('hnsw.ef_search', :ef, true)"),
+                      {"ef": str(min(1000, max(80, 2 * k)))})
+            if kind is not None:
+                # Score the filtered set exactly, avoiding HNSW's post-filter candidate loss.
+                sql = ("WITH scoped AS MATERIALIZED (SELECT id, embedding FROM rag_items WHERE kind = :kind) "
+                       "SELECT id, 1 - (embedding <=> CAST(:q AS vector)) AS cos FROM scoped "
+                       "ORDER BY cos DESC, id LIMIT :k")
+            else:
+                sql = ("SELECT id, 1 - (embedding <=> CAST(:q AS vector)) AS cos FROM rag_items "
+                       "ORDER BY embedding <=> CAST(:q AS vector) LIMIT :k")
+            rows = c.execute(text(sql), {"q": _vec_literal(qvec), "k": k, "kind": kind}).all()
         return {r[0]: float(r[1]) for r in rows}
 
 

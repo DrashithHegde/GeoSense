@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import rasterio
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from rasterio.windows import Window
 from shapely.geometry import mapping
 from sqlalchemy import text
@@ -186,16 +186,18 @@ async def get_latest_aqi_surface():
         "city": get_city().id,
         "available": False,
         "status": "expired" if expired else surface.get("generation_status", "not_generated"),
-        "reason": (("AQI data expired (readings older than 48 hours) — refreshing now." if refreshing else
-                    "Station readings are now older than 48 hours, so the AQI layer is hidden. Regenerate it: "
+        "reason": (("AQI station readings failed freshness checks — refreshing now." if refreshing else
+                    "Station readings are expired or their freshness cannot be verified. Regenerate AQI: "
                     f"python scripts/generate_aqi_station_surface.py --city {get_city().id}")
                    if expired else surface.get("reason")),
         "reading_age_hours": reading_age(surface),
-        "refresh": {"auto": aqi_refresh.enabled(), "running": refreshing,
+        "refresh": {"auto": False, "orchestrator": "github_actions", "running": refreshing,
                     "last_attempt": st["last_attempt"], "last_result": st["last_result"]},
         "methodology": surface.get("methodology"),
         "stations": surface.get("stations", []),
         "audit": surface.get("audit"),
+        "source_timestamp": surface.get("source_timestamp"),
+        "coverage": surface.get("coverage"),
         "generated_at": surface.get("generated_at"),
     }
     if surface.get("generation_status") != "generated" or expired:
@@ -204,7 +206,6 @@ async def get_latest_aqi_surface():
         **base, **_layer_urls(surface, "aqi"),
         "available": True,
         "coordinates": surface["mapbox_coordinates"],
-        "source_timestamp": surface.get("source_timestamp"),
         "interpretation": surface.get("interpretation"),
         "interpolation": surface.get("interpolation"),
         "visualization": surface.get("visualization"),
@@ -311,10 +312,16 @@ async def get_latest_water_health_surface():
 @router.get("/surfaces/composite/latest")
 async def get_latest_composite_surface():
     """The latest composite environmental stress surface of the city."""
+    from app.services.composite_v2 import composite_uses_stale_air
+
     surfaces = _manifest_surfaces()
     surface = surfaces.get("composite")
     if not surface or surface.get("generation_status", "generated") != "generated":
         raise HTTPException(status_code=404, detail=f"No composite surface has been generated for {get_city().name} yet")
+    if composite_uses_stale_air(surfaces):
+        raise HTTPException(status_code=503, detail={
+            "code": "DATA_UNAVAILABLE", "message": "Composite needs rebuilding without the expired or superseded AQI input",
+        })
     urls = _layer_urls(surface, "composite")
     if not urls["sharp_url"]:
         raise HTTPException(status_code=503, detail="Composite surface manifest contains an unsafe image path")
@@ -326,6 +333,8 @@ async def get_latest_composite_surface():
         "methodology": surface.get("methodology", "Composite environmental stress"),
         "interpretation": surface.get("interpretation", "Relative stress index 0-1"),
         "inputs_used": surface.get("inputs_used"),
+        "input_versions": surface.get("input_versions"),
+        "air_source_timestamp": surface.get("air_source_timestamp"),
         "weights": surface.get("weights"),
         "visualization": surface.get("visualization"),
         "nodata": True,
@@ -498,7 +507,9 @@ def _pixel_block(lon: float, lat: float) -> dict[str, Any]:
         aqi = read_aqi_pixel(lon, lat)
     except Exception as exc:  # never fabricate; report why
         aqi = {"value": None, "nodata": True, "available": False, "reason": f"AQI read failed: {exc}"}
-    composite = safe(lambda: _read_manifest_pixel("composite", lon, lat, digits=3))
+    from app.services.composite_v2 import composite_uses_stale_air
+    composite = safe(lambda: None if composite_uses_stale_air(_manifest_surfaces())
+                     else _read_manifest_pixel("composite", lon, lat, digits=3))
     if composite and not composite.get("nodata"):
         try:
             from app.services.composite_v2 import read_components_pixel
@@ -523,7 +534,8 @@ _CELL_SQL = text("""
                ST_AsBinary(sc.geometry) AS cell_wkb, ST_X(sc.centroid) AS centroid_lon, ST_Y(sc.centroid) AS centroid_lat,
                ST_Distance(sc.centroid::geography, point.geom::geography) AS dist_m, 1 AS match_rank
         FROM spatial_cells sc, point
-        WHERE sc.city = :city AND ST_Contains(sc.geometry, point.geom)
+        WHERE sc.city = :city AND ST_Covers(sc.geometry, point.geom)
+        ORDER BY sc.id
         LIMIT 1
     ),
     fallback_cell AS (
@@ -651,13 +663,16 @@ async def get_point_history(lon: float, lat: float, db_cm=Depends(_db_cm)):
     with db_cm as db:
         row = db.execute(text("""
             SELECT id FROM spatial_cells
-            WHERE city = :city AND ST_Contains(geometry, ST_SetSRID(ST_MakePoint(:lon, :lat), 4326)) LIMIT 1
+            WHERE city = :city AND ST_Covers(geometry, ST_SetSRID(ST_MakePoint(:lon, :lat), 4326))
+            ORDER BY id LIMIT 1
         """), {"lon": lon, "lat": lat, "city": get_city().id}).scalar_one_or_none()
         if row is None:
-            raise HTTPException(status_code=404, detail="No analytical cell at this point")
+            raise HTTPException(status_code=404, detail={
+                "code": "CELL_NOT_FOUND", "message": "No analytical cell at this point",
+            })
         h = cell_history(db, row, lat, lon)
     if h is None:
-        return {"available": False,
+        return {"available": False, "status": "DATA_UNAVAILABLE",
                 "reason": f"Seasonal history not built yet (run scripts/build_history.py --city {get_city().id})."}
     return {"available": True, **h}
 
@@ -679,16 +694,20 @@ async def refresh_aqi_now(background_tasks: BackgroundTasks, request: Request):
 
 
 @router.post("/admin/bundle/reload")
-async def reload_data_bundle(request: Request):
+async def reload_data_bundle(request: Request, expected_sha256: str | None = Query(None, pattern=r"^[a-f0-9]{64}$")):
     """Fetch & validate the latest durable data bundle from Azure Blob Storage (or DATA_BUNDLE_URL)."""
     from starlette.concurrency import run_in_threadpool
-    from app.api.admin_guard import require_admin
+    from app.api.admin_guard import PIPELINE_LOCK, require_admin
     require_admin(request)
 
     def _do_reload():
         import json
         import os
         import scripts.data_bundle as db_mod
+        if expected_sha256:
+            if not db_mod._fetch_from_blob(force=False, expected_sha256=expected_sha256):
+                raise RuntimeError("Private Blob configuration unavailable")
+            return json.loads(db_mod.MARKER.read_text(encoding="utf-8"))
         urls = [u.strip() for u in os.getenv("DATA_BUNDLE_URL", "").split(",") if u.strip()]
         rc = db_mod.fetch(urls, force=True)
         if rc != 0:
@@ -697,11 +716,15 @@ async def reload_data_bundle(request: Request):
             return json.loads(db_mod.MARKER.read_text(encoding="utf-8"))
         return {"reloaded": True}
 
+    if not PIPELINE_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A data update is already running")
     try:
         info = await run_in_threadpool(_do_reload)
         return {"status": "reloaded", "bundle": info}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Bundle reload failed: {exc}")
+    except Exception:
+        raise HTTPException(status_code=503, detail="Bundle reload could not be verified") from None
+    finally:
+        PIPELINE_LOCK.release()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -730,8 +753,39 @@ async def health_check():
 
 
 @router.get("/system/status")
-async def get_system_status(db_cm=Depends(_db_cm)):
+def get_system_status(db_cm=Depends(_db_cm)):
     """Read-only pipeline status of the city: cells, ML snapshot, models, layers, history, AQI refresh."""
     from app.services.operational_status import get_operational_status
     with db_cm as db:
         return get_operational_status(db)
+
+
+@router.get("/ready")
+def readiness_check(expected_sha256: str | None = Query(None, pattern=r"^[a-f0-9]{64}$")):
+    """Check dependencies required by the current deployment configuration."""
+    from fastapi.responses import JSONResponse
+    from app.core.config import get_settings
+    from app.database import engine, test_database_connection
+    from app.services.rag.embedder import get_embedder
+    from app.services.rag.readiness import verify_document_index
+    from scripts.data_bundle import MARKER
+
+    if expected_sha256:
+        try:
+            loaded_sha256 = json.loads(MARKER.read_text(encoding="utf-8")).get("sha256")
+        except (OSError, ValueError):
+            loaded_sha256 = None
+        if loaded_sha256 != expected_sha256:
+            return JSONResponse({"status": "unready", "bundle": "checksum_not_loaded"}, status_code=503)
+
+    try:
+        test_database_connection()
+    except Exception:
+        return JSONResponse({"status": "unready", "database": "unreachable", "rag": "unchecked"}, status_code=503)
+    required = get_settings().rag_required_passages
+    if required:
+        try:
+            verify_document_index(engine, get_embedder(), required)
+        except Exception:
+            return JSONResponse({"status": "unready", "database": "ok", "rag": "unavailable"}, status_code=503)
+    return {"status": "ready", "database": "ok", "rag": "ready" if required else "optional"}

@@ -134,23 +134,32 @@ async def hotspots(model: str = Query("isolation_forest",
                                      pattern="^(isolation_forest|heat_residual|water_health|if_ndvi|if_lst|if_water_health|if_aqi)$"),
                    limit: int = Query(1500, ge=1, le=5000)):
     sql = text("""
-        SELECT DISTINCT ON (ar.cell_id) ar.cell_id, sc.cell_code, sc.municipality_name,
+        WITH latest AS (
+            SELECT max(ar.observed_at) AS observed_at
+            FROM anomaly_results ar JOIN spatial_cells sc ON sc.id = ar.cell_id
+            WHERE sc.city = :city AND ar.model_name = :m
+        )
+        SELECT ar.cell_id, sc.cell_code, sc.municipality_name,
                ST_X(sc.centroid) AS lon, ST_Y(sc.centroid) AS lat,
-               ar.anomaly_score, ar.anomaly_type, ar.root_cause, ar.observed_at
+               ar.anomaly_score, ar.anomaly_type, ar.root_cause, ar.observed_at, ar.is_anomaly
         FROM anomaly_results ar JOIN spatial_cells sc ON sc.id = ar.cell_id
-        WHERE sc.city = :city AND ar.model_name = :m AND ar.is_anomaly
-          AND (:m <> 'xgboost_lst_residual_v1' OR ar.anomaly_type = 'unexplained_heat')
-        ORDER BY ar.cell_id, ar.observed_at DESC
+        WHERE sc.city = :city AND ar.model_name = :m
+          AND ar.observed_at = (SELECT observed_at FROM latest)
     """)
     with engine.connect() as conn:
         rows = conn.execute(sql, {"m": MODELS[model], "city": get_city().id}).mappings().all()
-    rows = sorted(rows, key=lambda r: abs(r["anomaly_score"]), reverse=True)[:limit]
+    flagged = [r for r in rows if r["is_anomaly"] and (
+        model != "heat_residual" or r["anomaly_type"] == "unexplained_heat"
+    )]
+    status = "DATA_UNAVAILABLE" if not rows else "NO_ANOMALY" if not flagged else "AVAILABLE"
+    rows = sorted(flagged, key=lambda r: abs(r["anomaly_score"]), reverse=True)[:limit]
     scores = [abs(r["anomaly_score"]) for r in rows] or [1.0]
     lo, hi = min(scores), max(scores)
     return {
         "type": "FeatureCollection",
         "model": MODELS[model],
         "city": get_city().id,
+        "status": status,
         "features": [{
             "type": "Feature",
             "geometry": {"type": "Point", "coordinates": [r["lon"], r["lat"]]},

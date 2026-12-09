@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
@@ -35,6 +37,39 @@ class ApiEndpointTests(unittest.TestCase):
         data = self.client.get("/api/health").json()
         self.assertEqual(data["status"], "healthy")
         self.assertIn(data["database"], ("ok", "unreachable"))
+
+    def test_readiness_fails_on_database_outage(self):
+        from unittest.mock import patch
+
+        with patch("app.database.test_database_connection", side_effect=RuntimeError("private detail")):
+            response = self.client.get("/api/ready")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json(), {"status": "unready", "database": "unreachable", "rag": "unchecked"})
+
+    def test_expected_checksum_distinguishes_current_and_lagging_replica(self):
+        from unittest.mock import Mock, patch
+
+        expected = "a" * 64
+        for loaded, status in (("b" * 64, 503), (expected, 200)):
+            marker = Mock()
+            marker.read_text.return_value = '{"sha256":"' + loaded + '"}'
+            with patch("scripts.data_bundle.MARKER", marker), \
+                 patch("app.database.test_database_connection"), \
+                 patch("app.core.config.get_settings", return_value=Mock(rag_required_passages=0)):
+                response = self.client.get("/api/ready", params={"expected_sha256": expected})
+            self.assertEqual(response.status_code, status)
+
+    def test_hotspots_distinguish_missing_snapshot_from_no_anomaly(self):
+        engine = MagicMock()
+        connection = engine.connect.return_value.__enter__.return_value
+        result = connection.execute.return_value.mappings.return_value
+        with patch("app.api.intelligence.engine", engine):
+            result.all.return_value = []
+            self.assertEqual(self.client.get("/api/ml/hotspots?city=bengaluru").json()["status"], "DATA_UNAVAILABLE")
+            result.all.return_value = [{"is_anomaly": False, "observed_at": datetime.now(timezone.utc)}]
+            body = self.client.get("/api/ml/hotspots?city=bengaluru").json()
+            self.assertEqual(body["status"], "NO_ANOMALY")
+            self.assertEqual(body["features"], [])
 
     def test_cities_lists_all_three(self):
         data = self.client.get("/api/cities").json()
@@ -79,13 +114,19 @@ class ApiEndpointTests(unittest.TestCase):
 
     def test_city_without_layers_says_so(self):
         """A city whose layers are not generated yet answers 404 with a reason, never another city's data."""
-        from app.core.cities import get_city
-        if (get_city("bengaluru").data_dir / "surfaces" / "manifest.json").exists():
-            self.skipTest("Bengaluru layers already generated here")
-        res = self.client.get("/api/surfaces/ndvi/latest?city=bengaluru")
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from app.services.surfaces.ndvi_surface import load_latest_ndvi_surface
+
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "manifest.json"
+            with patch("app.api.routes.load_latest_ndvi_surface", lambda: load_latest_ndvi_surface(missing)), \
+                 patch("app.api.routes.MANIFEST", missing):
+                res = self.client.get("/api/surfaces/ndvi/latest?city=bengaluru")
+                aqi = self.client.get("/api/surfaces/aqi/latest?city=bengaluru").json()
         self.assertEqual(res.status_code, 404)
         self.assertIn("Bengaluru", res.json()["detail"])
-        aqi = self.client.get("/api/surfaces/aqi/latest?city=bengaluru").json()
         self.assertFalse(aqi["available"])
         self.assertEqual(aqi["city"], "bengaluru")
 
