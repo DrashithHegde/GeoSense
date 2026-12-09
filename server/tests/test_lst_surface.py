@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import rasterio
@@ -23,6 +23,7 @@ from app.services.surfaces.lst_surface import (
     MANIFEST_PATH,
     NODATA_VALUE,
     _smooth_lst_visualization,
+    generate_lst_surface,
     lst_to_rgba,
     get_lst_export_bounds,
     publish_lst_geotiff,
@@ -30,6 +31,22 @@ from app.services.surfaces.lst_surface import (
 
 
 class LstSurfaceTests(unittest.TestCase):
+    def test_export_fills_pixels_outside_the_composite_footprint(self) -> None:
+        collection = Mock()
+        collection.size.return_value.getInfo.return_value = 1
+        clipped = collection.map.return_value.map.return_value.median.return_value.select.return_value.clip.return_value
+
+        with (
+            patch("app.services.surfaces.lst_surface.initialize_ee"),
+            patch("app.services.surfaces.lst_surface.get_lst_export_aoi"),
+            patch("app.services.surfaces.lst_surface._build_lst_collection", return_value=collection),
+            patch("requests.get", side_effect=RuntimeError("stop before the download")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop before the download"):
+                generate_lst_surface("2026-10-24", "2026-12-08")
+
+        clipped.unmask.assert_called_once_with(NODATA_VALUE, sameFootprint=False)
+
     def test_visual_smoothing_preserves_scientific_values_and_mask(self) -> None:
         values = np.full((7, 7), NODATA_VALUE, dtype=np.float32)
         values[2:5, 2:5] = np.array([[20, 20, 20], [20, 40, 20], [20, 20, 20]], dtype=np.float32)

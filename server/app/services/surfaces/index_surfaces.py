@@ -94,7 +94,7 @@ def ndvi_window(manifest_path: Path = MANIFEST_PATH) -> tuple[str, str] | None:
 
 # ── Earth Engine (runs on the user's machine) ────────────────────────────────
 
-def build_index_composite(index: str, *, start_date: str, end_date: str, bounds):
+def build_index_composite(index: str, *, start_date: str, end_date: str, bounds, scenes=None):
     import ee
     from gee.ingest_ndvi_ndwi import S2_DATASET, mask_s2_sr
 
@@ -105,6 +105,12 @@ def build_index_composite(index: str, *, start_date: str, end_date: str, bounds)
         ee.ImageCollection(S2_DATASET)
         .filterDate(start_date, end_date)
         .filterBounds(region)
+    )
+    if scenes is not None:
+        from gee.scene_inventory import source_scenes
+        scenes.extend(source_scenes(collection))
+    collection = (
+        collection
         .select(["B8", "B11", "QA60"])
         .map(mask_s2_sr)
         .map(lambda img: img.normalizedDifference([b1, b2]).rename(index.upper()))
@@ -180,7 +186,7 @@ def download_geotiff(image, region, destination: Path, scale: int = SCALE_METERS
 # ── publish (pure; testable without Earth Engine) ────────────────────────────
 
 def publish_index_geotiff(index: str, source_path: Path, *, start_date: str, end_date: str, image_count: int,
-                          output_root: Path = SURFACE_ROOT) -> dict[str, Any]:
+                          scenes: list | None = None, output_root: Path = SURFACE_ROOT) -> dict[str, Any]:
     """Validate a real export, store the scientific GeoTIFF unchanged, record provenance."""
     spec = INDEX_SPECS[index]
     with rasterio.open(source_path) as src:
@@ -219,6 +225,7 @@ def publish_index_geotiff(index: str, source_path: Path, *, start_date: str, end
         "source_scale_m": SCALE_METERS,
         "resolution_note": "B11 (SWIR-1) is native 20 m; exported at 20 m, not resampled to 10 m",
         "source_period": {"start": start_date, "end": end_date},
+        **({"source_scenes": scenes} if scenes is not None else {}),
         "image_count": int(image_count),
         "timestamp": ts,
         "geotiff_filename": f"indices/{tif.name}",
@@ -280,12 +287,13 @@ def generate_index_surface(index: str, *, start_date: str, end_date: str) -> dic
     from gee.gee_client import initialize_ee
 
     initialize_ee()
-    image, region, count = build_index_composite(index, start_date=start_date, end_date=end_date,
+    scenes = []
+    image, region, count = build_index_composite(index, scenes=scenes, start_date=start_date, end_date=end_date,
                                                  bounds=get_study_region_bounds())
     with tempfile.TemporaryDirectory(prefix=f"geosense-{index}-") as tmp:
         dl = Path(tmp) / f"{index}.tif"
         download_geotiff(image, region, dl)
-        rec = publish_index_geotiff(index, dl, start_date=start_date, end_date=end_date, image_count=count)
+        rec = publish_index_geotiff(index, dl, start_date=start_date, end_date=end_date, scenes=scenes, image_count=count)
     if index == "ndmi":
         publish_derived_records(rec)
     return rec

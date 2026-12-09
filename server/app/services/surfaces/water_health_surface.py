@@ -157,7 +157,7 @@ def build_water_mask(composite: Any) -> Any:
     ).rename("water_mask")
 
 
-def build_water_health_composite(*, start_date: str, end_date: str, bounds: tuple[float, float, float, float]):
+def build_water_health_composite(*, start_date: str, end_date: str, bounds: tuple[float, float, float, float], scenes=None):
     """Build exactly the established cloud-masked Sentinel-2 Water Health composite."""
     initialize_ee()
     region = ee.Geometry.Rectangle(list(bounds), proj=CRS, geodesic=False)
@@ -165,6 +165,12 @@ def build_water_health_composite(*, start_date: str, end_date: str, bounds: tupl
         ee.ImageCollection(S2_DATASET)
         .filterDate(start_date, end_date)
         .filterBounds(region)
+    )
+    if scenes is not None:
+        from gee.scene_inventory import source_scenes
+        scenes.extend(source_scenes(collection))
+    collection = (
+        collection
         .select(["B3", "B4", "B5", "B8", "B11", "QA60"])
         .map(mask_s2_sr)
         .map(add_indices)
@@ -594,7 +600,7 @@ def publish_water_health_geotiff(
     start_date: str,
     end_date: str,
     image_count: int,
-    output_root: Path = SURFACE_ROOT,
+    scenes: list | None = None, output_root: Path = SURFACE_ROOT,
     land_visualization_mask_path: Path | None = None,
     write_scientific_geotiff: bool = True,
 ) -> dict[str, Any]:
@@ -733,7 +739,8 @@ def publish_water_health_geotiff(
                           "mndwi_formula": context["indices"]["mndwi"],
                           "ndci_proxy_formula": context["indices"]["ndci_proxy"],
                           "turbidity_proxy_formula": context["indices"]["turbidity_proxy"]},
-        "images_found": image_count, "image_count": image_count, "crs": CRS,
+        "images_found": image_count, **({"source_scenes": scenes} if scenes is not None else {}),
+        "image_count": image_count, "crs": CRS,
         "scale_m": SCALE_METERS,
         "unit": "index_0_to_1",
         "bounds": {"west": west, "south": south, "east": east, "north": north},
@@ -810,8 +817,9 @@ def generate_water_health_surface(*, start_date: str, end_date: str) -> dict[str
     """Generate a real current-window Water Health surface; no database writes occur."""
     initialize_ee()
     bounds = get_water_health_export_bounds()
+    scenes = []
     image, land_visual_mask, region, image_count = build_water_health_composite(
-        start_date=start_date, end_date=end_date, bounds=bounds
+        scenes=scenes, start_date=start_date, end_date=end_date, bounds=bounds
     )
     with tempfile.TemporaryDirectory(prefix="geosense-wh-") as temp:
         temp_root = Path(temp)
@@ -823,7 +831,7 @@ def generate_water_health_surface(*, start_date: str, end_date: str) -> dict[str
             downloaded,
             start_date=start_date,
             end_date=end_date,
-            image_count=image_count,
+            scenes=scenes, image_count=image_count,
             land_visualization_mask_path=land_mask_path,
         )
 
@@ -848,6 +856,7 @@ def regenerate_water_health_visualization(*, start_date: str, end_date: str) -> 
             geotiff_path,
             start_date=start_date,
             end_date=end_date,
+            scenes=previous.get("source_scenes"),
             image_count=int(previous.get("image_count", image_count)),
             land_visualization_mask_path=land_mask_path,
             write_scientific_geotiff=False,

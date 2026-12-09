@@ -282,7 +282,7 @@ def publish_lst_geotiff(
     start_date: str,
     end_date: str,
     image_count: int,
-    output_root: Path = SURFACE_ROOT,
+    scenes: list | None = None, output_root: Path = SURFACE_ROOT,
 ) -> dict[str, Any]:
     """Validate a real GEE export and publish canonical TIFF, PNG, glow PNG, and manifest."""
     context = source_context(start_date, end_date)
@@ -385,6 +385,7 @@ def publish_lst_geotiff(
         "methodology": METHODOLOGY,
         "dataset": " + ".join(LST_DATASETS),
         "source_period": {"start": start_date, "end": end_date, "days": COMPOSITE_WINDOW_DAYS},
+        **({"source_scenes": scenes} if scenes is not None else {}),
         "image_count": image_count,
         "scale_m": SCALE_METERS,
         "unit": "celsius",
@@ -437,13 +438,15 @@ def generate_lst_surface(start_date: str, end_date: str) -> dict[str, Any]:
     if image_count == 0:
         raise RuntimeError(f"No Landsat 8/9 scenes intersect the municipality union for {start_date} to {end_date}")
 
+    from gee.scene_inventory import source_scenes
     composite = (
         collection.map(mask_landsat_l2)
         .map(add_lst_celsius)
         .median()
         .select("LST")
         .clip(region)
-        .unmask(NODATA_VALUE)
+        # Earth Engine can return zero outside the original image footprint.
+        .unmask(NODATA_VALUE, sameFootprint=False)
     )
     download_url = composite.getDownloadURL({
         "name": f"GeoSense_LST_{end_date}",
@@ -482,7 +485,7 @@ def generate_lst_surface(start_date: str, end_date: str) -> dict[str, Any]:
             geotiff_path,
             start_date=start_date,
             end_date=end_date,
-            image_count=image_count,
+            scenes=source_scenes(collection), image_count=image_count,
         )
 
 

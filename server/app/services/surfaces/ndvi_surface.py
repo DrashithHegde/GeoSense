@@ -144,7 +144,7 @@ def get_ndvi_export_bounds() -> tuple[float, float, float, float]:
     return get_study_region_bounds()
 
 
-def build_ndvi_composite(*, start_date: str, end_date: str, bounds: tuple[float, float, float, float]):
+def build_ndvi_composite(*, start_date: str, end_date: str, bounds: tuple[float, float, float, float], scenes=None):
     """Build exactly the established cloud-masked Sentinel-2 NDVI composite."""
     source_context(start_date, end_date)  # fixed 14-day compatibility guard
     region = ee.Geometry.Rectangle(list(bounds), proj=CRS, geodesic=False)
@@ -152,6 +152,12 @@ def build_ndvi_composite(*, start_date: str, end_date: str, bounds: tuple[float,
         ee.ImageCollection(S2_DATASET)
         .filterDate(start_date, end_date)
         .filterBounds(region)
+    )
+    if scenes is not None:
+        from gee.scene_inventory import source_scenes
+        scenes.extend(source_scenes(collection))
+    collection = (
+        collection
         .map(mask_s2_sr)
         .map(add_indices)
     )
@@ -412,7 +418,7 @@ def publish_ndvi_geotiff(
     start_date: str,
     end_date: str,
     image_count: int,
-    output_root: Path = SURFACE_ROOT,
+    scenes: list | None = None, output_root: Path = SURFACE_ROOT,
 ) -> dict[str, Any]:
     """Validate a real GEE export and publish canonical TIFF + 3 heatmap PNG layers.
 
@@ -502,7 +508,8 @@ def publish_ndvi_geotiff(
         "semantic_label": "NDVI · Vegetation Signal",
         "preprocessing": {"composite": context["composite"], "window_days": context["window_days"],
                           "cloud_mask": context["cloud_mask"], "ndvi_formula": context["indices"]["ndvi"]},
-        "images_found": image_count, "image_count": image_count, "crs": CRS,
+        "images_found": image_count, **({"source_scenes": scenes} if scenes is not None else {}),
+        "image_count": image_count, "crs": CRS,
         "scale_m": SCALE_METERS,
         "bounds": {"west": west, "south": south, "east": east, "north": north},
         "mapbox_coordinates": mapbox_coordinates((west, south, east, north)),
@@ -561,11 +568,12 @@ def generate_ndvi_surface(*, start_date: str, end_date: str) -> dict[str, Any]:
     """Generate a real current-window NDVI surface; no database writes occur."""
     initialize_ee()
     bounds = get_ndvi_export_bounds()
-    image, region, image_count = build_ndvi_composite(start_date=start_date, end_date=end_date, bounds=bounds)
+    scenes = []
+    image, region, image_count = build_ndvi_composite(scenes=scenes, start_date=start_date, end_date=end_date, bounds=bounds)
     with tempfile.TemporaryDirectory(prefix="geosense-ndvi-") as temp:
         downloaded = Path(temp) / "ndvi_download.tif"
         _download_geotiff(image, region, downloaded)
-        return publish_ndvi_geotiff(downloaded, start_date=start_date, end_date=end_date, image_count=image_count)
+        return publish_ndvi_geotiff(downloaded, start_date=start_date, end_date=end_date, scenes=scenes, image_count=image_count)
 
 
 def load_latest_ndvi_surface(manifest_path: Path = MANIFEST_PATH) -> dict[str, Any] | None:
