@@ -151,14 +151,20 @@ def chunk(text: str, size: int = CHUNK_WORDS, overlap: int = OVERLAP_WORDS) -> l
 
 def passages_for(doc: dict, pages: list[tuple[int, str]]) -> list[dict[str, Any]]:
     out = []
+    seen = set()
     for page, raw in pages:
         text = clean_page(raw)
         if not text:
             continue
         for j, part in enumerate(chunk(text)):
+            normalized = " ".join(part.casefold().split())
+            if normalized in seen:
+                continue
+            seen.add(normalized)
             out.append({"id": f"{doc['id']}:p{page}:{j}", "doc_id": doc["id"], "kind": "passage", "page": page,
                         "title": doc["title"], "citation": doc["citation"], "source_type": doc["source_type"],
                         "url": doc.get("landing") or doc["urls"][0], "doi": doc.get("doi"),
+                        "year": doc.get("year"), "publisher": doc.get("publisher"), "city": doc.get("city"),
                         "supports": doc.get("supports", []), "text": part})
     return out
 
@@ -193,6 +199,10 @@ def build_passages(sources: list[dict] | None = None, log=print) -> tuple[list[d
 def load_passages(path: Path = PASSAGES) -> list[dict[str, Any]]:
     """Document passages: from the local corpus file, or (on a deployed server, where the
     third-party documents are not shipped) from the database table the ingestion filled."""
+    from app.core.config import get_settings
+
+    if path == PASSAGES and get_settings().rag_required_passages:
+        return _passages_from_db(required=True)
     if path.exists():
         return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
     return _passages_from_db()
@@ -202,18 +212,25 @@ class CorpusUnavailable(RuntimeError):
     """The configured document corpus could not be loaded."""
 
 
-def _passages_from_db() -> list[dict[str, Any]]:
+def _passages_from_db(*, required: bool = False) -> list[dict[str, Any]]:
     try:
         from sqlalchemy import text
 
         from app.database import engine
         with engine.connect() as c:
             if not c.execute(text("SELECT to_regclass('rag_items')")).scalar():
+                if required:
+                    raise CorpusUnavailable("missing_rag_items")
                 return []
             rows = c.execute(text("SELECT id, doc_id, page, title, citation, url, source_type, text, meta "
                                   "FROM rag_items WHERE kind = 'passage' ORDER BY id")).mappings().all()
-    except Exception:
+    except CorpusUnavailable:
+        raise
+    except Exception as exc:
+        if required:
+            raise CorpusUnavailable("rag_items_read_failed") from exc
         return []
     return [{"id": r["id"], "doc_id": r["doc_id"], "kind": "passage", "page": r["page"], "title": r["title"],
              "citation": r["citation"], "url": r["url"], "source_type": r["source_type"], "text": r["text"],
+             **{k: (r["meta"] or {}).get(k) for k in ("year", "publisher", "city", "doi")},
              "supports": (r["meta"] or {}).get("supports") or []} for r in rows]

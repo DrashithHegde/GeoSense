@@ -8,7 +8,7 @@ Steps
      in data/rag/corpus/raw with its SHA-256).
   2. Extract text page by page (pypdf), clean it (hyphenation, reference lists, contents pages).
   3. Chunk into ~180-word passages with 40-word overlap, never across pages (citable "p. N").
-  4. Embed the passages AND the 51 curated notes with the RAG embedding model.
+  4. Embed the passages and the current curated notes with the RAG embedding model.
   5. Store in pgvector (HNSW cosine index) — or in memory if the database has no pgvector.
 Then run scripts/eval_rag.py to measure retrieval quality.
 """
@@ -46,7 +46,8 @@ def main() -> int:
               "retrieval will use BM25 until embeddings are built.")
         return 1
     notes = [{"id": d["knowledge_id"], "kind": "note", "title": d["title"], "text": d["content"], "tags": d.get("tags"),
-              "citation": d["source"], "url": d.get("url"), "source_type": d.get("source_type")}
+              "citation": d["source"], "url": d.get("url"), "source_type": d.get("source_type"),
+              **{key: d.get(key) for key in ("city", "year", "publisher", "doi")}}
              for d in retriever.load_kb()]
     print(f"4-5. Embed + store ({len(notes)} notes, {len(passages)} passages)")
     meta = build_store(notes + passages, emb)

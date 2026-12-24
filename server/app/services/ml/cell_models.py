@@ -259,7 +259,7 @@ def run_station_isolation_forest(stations: list[dict]) -> dict[str, Any]:
             "stations": res}
 
 
-def _spatial_cv(X, y, groups, params, model="xgb"):
+def _spatial_cv(X, y, groups, params, model="xgb", contributions=None):
     import xgboost as xgb
     from sklearn.linear_model import LinearRegression
 
@@ -267,6 +267,8 @@ def _spatial_cv(X, y, groups, params, model="xgb"):
     for tr, te in GroupKFold(n_splits=5).split(X, y, groups):
         m = (xgb.XGBRegressor(**params) if model == "xgb" else LinearRegression()).fit(X[tr], y[tr])
         oof[te] = m.predict(X[te])
+        if contributions is not None:
+            contributions[te] = m.get_booster().predict(xgb.DMatrix(X[te]), pred_contribs=True)
     return oof, {"r2_spatial_cv": float(r2_score(y, oof)), "rmse_c": float(np.sqrt(mean_squared_error(y, oof))),
                  "mae_c": float(mean_absolute_error(y, oof))}
 
@@ -282,12 +284,15 @@ def run_xgboost_lst(rows: list[dict]) -> dict[str, Any]:
     yo = y[ok]
     rows_ok = [r for r, k in zip(rows, ok) if k]
     groups = np.array([f"{int(r['lon'] // BLOCK_DEG)}_{int(r['lat'] // BLOCK_DEG)}" for r in rows_ok])
+    if np.unique(groups).size < 5:
+        return {"status": "insufficient", "eligible": int(ok.sum()), "results": {},
+                "reason": "Fewer than five populated spatial blocks"}
     params = dict(n_estimators=400, max_depth=4, learning_rate=0.05, subsample=0.8, colsample_bytree=0.9,
                   min_child_weight=5, reg_lambda=1.0, random_state=RANDOM_STATE, n_jobs=4)
 
     # simple baseline (spec: compare against simpler models)
     _, lin = _spatial_cv(base[ok], yo, groups, params, model="linear")
-    oof, best = _spatial_cv(base[ok], yo, groups, params)
+    _, best = _spatial_cv(base[ok], yo, groups, params)
     feats, chosen = list(XGB_FEATURES), "land cover (7 features)"
     candidates = {"linear_baseline": lin, "xgboost_land_cover": best}
     for label, extra in XGB_OPTIONAL_SETS:
@@ -295,19 +300,22 @@ def run_xgboost_lst(rows: list[dict]) -> dict[str, Any]:
         if (np.isfinite(Xe[:, len(XGB_FEATURES):]).mean(axis=0) < 0.2).any():   # supporting index not available
             candidates[f"xgboost{label}"] = {"status": "skipped: index not available"}
             continue
-        oof_e, m_e = _spatial_cv(Xe, yo, groups, params)
+        _, m_e = _spatial_cv(Xe, yo, groups, params)
         candidates[f"xgboost{label}"] = m_e
         if m_e["rmse_c"] <= best["rmse_c"] - XGB_MIN_GAIN_C:
-            oof, best, feats, chosen = oof_e, m_e, XGB_FEATURES + extra, f"land cover {label}"
+            best, feats, chosen = m_e, XGB_FEATURES + extra, f"land cover {label}"
     Xo = _matrix(rows_ok, feats)
+    contribs = np.empty((len(yo), len(feats) + 1))
+    oof, _ = _spatial_cv(Xo, yo, groups, params, contributions=contribs)
     rmse = best["rmse_c"]
     metrics = {**best, "n_cells": int(ok.sum()), "cv": "GroupKFold(5) on ~3 km spatial blocks",
                "baseline_std_c": float(yo.std()), "feature_set": chosen,
-               "linear_baseline_r2": lin["r2_spatial_cv"], "linear_baseline_rmse_c": lin["rmse_c"]}
+               "linear_baseline_r2": lin["r2_spatial_cv"], "linear_baseline_rmse_c": lin["rmse_c"],
+               "spatial_blocks": int(np.unique(groups).size),
+               "evaluation_scope": "Within-city snapshot CV; optional feature selection used the same folds"}
 
     final = xgb.XGBRegressor(**params).fit(Xo, yo)
     final.get_booster().feature_names = list(feats)
-    contribs = final.get_booster().predict(xgb.DMatrix(Xo, feature_names=feats), pred_contribs=True)
     gain = final.get_booster().get_score(importance_type="gain")
     tot = sum(gain.values()) or 1.0
     importance = {LABELS.get(f, f): round(gain.get(f, 0.0) / tot, 4) for f in feats}
@@ -324,6 +332,7 @@ def run_xgboost_lst(rows: list[dict]) -> dict[str, Any]:
             "residual_c": round(resid, 2),
             "flag": flag,
             "baseline_c": round(float(contribs[i, -1]), 2),
+            "attribution_basis": "held-out spatial fold prediction",
             "contributions_c": {LABELS[f]: round(c[f], 2) for f in feats},
             "top_drivers": [{"feature": f, "label": LABELS[f], "effect_c": round(c[f], 2), "value": r.get(f)} for f in top],
         }

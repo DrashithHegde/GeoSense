@@ -132,6 +132,19 @@ class XgboostFeatureSelectionTests(unittest.TestCase):
         self.assertIn("linear_baseline", out["model_comparison"])
         self.assertLess(out["model_comparison"]["xgboost+ NDBI"]["rmse_c"],
                         out["model_comparison"]["xgboost_land_cover"]["rmse_c"])
+        for result in out["results"].values():
+            self.assertEqual(result["attribution_basis"], "held-out spatial fold prediction")
+            total = result["baseline_c"] + sum(result["contributions_c"].values())
+            self.assertLessEqual(abs(total - result["expected_lst_c"]), 0.06)
+
+    def test_insufficient_spatial_blocks_do_not_attempt_cv(self):
+        from app.services.ml import cell_models as cm
+        rows = self._rows(with_ndbi=False, ndbi_matters=False)[:250]
+        for row in rows:
+            row["lon"], row["lat"] = 72.8, 19.0
+        out = cm.run_xgboost_lst(rows)
+        self.assertEqual(out["status"], "insufficient")
+        self.assertEqual(out["results"], {})
 
     def test_not_kept_when_it_adds_nothing_and_skipped_when_missing(self):
         from app.services.ml import cell_models as cm

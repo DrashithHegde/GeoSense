@@ -40,6 +40,15 @@ def load_cell_csv(db, season: str, path: Path | None = None) -> int:
                 for r in csv.DictReader(f)]
     if not rows:
         return 0
+    ids = {row["cell_id"] for row in rows}
+    city_ids = set(db.execute(text("""
+        SELECT id FROM spatial_cells WHERE city = :city AND id = ANY(:ids)
+    """), {"city": current_city_id(), "ids": sorted(ids)}).scalars())
+    if ids != city_ids:
+        raise ValueError(
+            f"{path.name}: {len(ids - city_ids)} cell IDs do not exist in the {current_city_id()} grid. "
+            "Verify the source grid mapping or regenerate the season against the target grid."
+        )
     cols = ", ".join(COLUMNS)
     vals = ", ".join(f":{c}" for c in COLUMNS)
     upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in COLUMNS if c != "cell_id")

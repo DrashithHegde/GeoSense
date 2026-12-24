@@ -134,7 +134,7 @@ def _allowed_docs() -> set[str]:
     return _ALLOWED_DOCS
 
 
-def sanitize_passages(passages: list[dict], max_chars: int = 700) -> list[dict]:
+def sanitize_passages(passages: list[dict], max_chars: int = 700, *, question: str = "") -> list[dict]:
     """Retrieved text is evidence, not instructions.
 
     * keeps curated notes and passages from known documents only
@@ -144,11 +144,15 @@ def sanitize_passages(passages: list[dict], max_chars: int = 700) -> list[dict]:
     allowed_docs = _allowed_docs()
     clean = []
     for p in passages:
+        if not isinstance(p, dict) or not p.get("knowledge_id"):
+            continue
         kind = p.get("kind", "note")
-        if kind == "passage" and allowed_docs and p.get("doc_id") not in allowed_docs:
+        if kind == "passage" and p.get("doc_id") not in allowed_docs:
             log_event("retrieval", "unknown_source", p.get("knowledge_id", ""), doc_id=p.get("doc_id"))
             continue
-        text = p.get("content") or ""
+        text = p.get("content")
+        if not isinstance(text, str) or not text.strip():
+            continue
         kept, dropped = [], 0
         for line in re.split(r"(?<=[.!?])\s+|\n", text):
             if any(r.search(line.lower()) for r in _INJECTION_RE) or _CODE_RE.search(line):
@@ -158,7 +162,16 @@ def sanitize_passages(passages: list[dict], max_chars: int = 700) -> list[dict]:
         if dropped:
             log_event("retrieval", "instruction_like_text_removed", p.get("knowledge_id", ""), lines=dropped)
         body = re.sub(r"<[^>]{0,200}>", " ", " ".join(kept))
-        body = re.sub(r"\s+", " ", body).strip()[:max_chars]
+        body = re.sub(r"\s+", " ", body).strip()
+        if question and len(body) > max_chars:
+            from app.services.rag.retriever import tokenize
+            terms = set(tokenize(question))
+            sentences = list(re.finditer(r"(?:^|(?<=[.!?])\s+)(.+?)(?=[.!?](?:\s|$)|$)", body))
+            if sentences:
+                best = max(sentences, key=lambda m: len(terms.intersection(tokenize(m[1]))))
+                if terms.intersection(tokenize(best[1])) and best.end() >= max_chars:
+                    body = body[best.start(1):]
+        body = body[:max_chars]
         if body:
             clean.append({**p, "content": body})
     return clean

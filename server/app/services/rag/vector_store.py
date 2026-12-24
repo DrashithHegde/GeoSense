@@ -7,6 +7,7 @@ with an exact dot product (fine for a few thousand passages).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -26,6 +27,24 @@ def _vec_literal(v: np.ndarray) -> str:
 
 def valid_query_vector(vector: np.ndarray, dim: int) -> bool:
     return vector.shape == (dim,) and bool(np.isfinite(vector).all()) and bool(np.any(vector))
+
+
+def embedding_fingerprint(items) -> str:
+    """Same embedding inputs in the ingestion and retrieval representations."""
+    rows = []
+    for item in items:
+        title = item["title"]
+        if "knowledge_id" in item and item.get("page") and item["kind"] == "passage":
+            title = title.removesuffix(f", p. {item['page']}")
+        rows.append((item.get("knowledge_id") or item["id"], item["kind"], title,
+                     item.get("tags") or "", item.get("content") or item["text"]))
+    return hashlib.sha256(json.dumps(sorted(rows), ensure_ascii=False).encode()).hexdigest()
+
+
+def valid_matrix(ids, vectors, dim):
+    return (bool(ids) and len(set(ids)) == len(ids) and vectors.shape == (len(ids), dim)
+            and bool(np.isfinite(vectors).all())
+            and np.allclose(np.linalg.norm(vectors, axis=1), 1, atol=1e-4))
 
 
 class PgVectorStore:
@@ -68,7 +87,8 @@ class PgVectorStore:
             rows = [{"id": it["id"], "kind": it["kind"], "doc_id": it.get("doc_id"), "page": it.get("page"),
                      "title": it.get("title"), "citation": it.get("citation"), "url": it.get("url"),
                      "source_type": it.get("source_type"), "text": it["text"],
-                     "meta": json.dumps({k: it.get(k) for k in ("supports", "doi")}), "emb": _vec_literal(v)}
+                     "meta": json.dumps({k: it.get(k) for k in ("supports", "doi", "year", "publisher", "city")}),
+                     "emb": _vec_literal(v)}
                     for it, v in zip(items, vectors)]
             for i in range(0, len(rows), 500):
                 c.execute(text("""INSERT INTO rag_items (id, kind, doc_id, page, title, citation, url, source_type,
@@ -88,7 +108,7 @@ class PgVectorStore:
                 n = c.execute(text("SELECT count(*) FROM rag_items")).scalar()
                 v = c.execute(text("SELECT value FROM rag_meta WHERE key = 'store'")).scalar()
             m = v if isinstance(v, dict) else (json.loads(v) if v else None)
-            return m if m and n else None
+            return m if m and n and m.get("items") == n else None
         except Exception:
             return None
 
@@ -104,7 +124,7 @@ class PgVectorStore:
                        "ORDER BY cos DESC, id LIMIT :k")
             else:
                 sql = ("SELECT id, 1 - (embedding <=> CAST(:q AS vector)) AS cos FROM rag_items "
-                       "ORDER BY embedding <=> CAST(:q AS vector) LIMIT :k")
+                       "ORDER BY embedding <=> CAST(:q AS vector), id LIMIT :k")
             rows = c.execute(text(sql), {"q": _vec_literal(qvec), "k": k, "kind": kind}).all()
         return {r[0]: float(r[1]) for r in rows}
 
@@ -127,11 +147,17 @@ class MemoryStore:
     def meta(self) -> dict | None:
         return json.loads(META.read_text()) if META.exists() else None
 
+    def matches(self, embedder_name: str, dim: int) -> bool:
+        meta = self.meta() or {}
+        return bool(self.ids and meta.get("embedder") == embedder_name
+                    and meta.get("dim") == dim and meta.get("items") == len(self.ids)
+                    and valid_matrix(self.ids, self.vecs, dim))
+
     def search(self, qvec: np.ndarray, k: int = 50) -> dict[str, float]:
         if not self.ids:
             return {}
         sims = self.vecs @ qvec
-        top = np.argsort(-sims)[:k]
+        top = np.lexsort((self.ids, -sims))[:k]
         return {self.ids[i]: float(sims[i]) for i in top}
 
 
@@ -142,7 +168,10 @@ def build_store(items: list[dict], embedder, log=print) -> dict[str, Any]:
     log(f"  embedding {len(items)} items with {embedder.name} ({embedder.dim}-d) …")
     # same text recipe as the in-memory fallback: title + curated tags (notes) + text
     vecs = embedder.embed_docs([f"{it.get('title', '')}. {it.get('tags') or ''}. {it['text']}" for it in items])
-    meta = {"embedder": embedder.name, "dim": int(vecs.shape[1]), "items": len(items),
+    if not valid_matrix([it["id"] for it in items], vecs, embedder.dim):
+        raise ValueError("Duplicate IDs or invalid embedding matrix")
+    meta = {"embedding_inputs_sha256": embedding_fingerprint(items),
+            "embedder": embedder.name, "dim": int(vecs.shape[1]), "items": len(items),
             "notes": sum(1 for it in items if it["kind"] == "note"),
             "passages": sum(1 for it in items if it["kind"] == "passage")}
     MemoryStore.save(items, vecs, meta)          # always keep a portable copy
@@ -158,18 +187,17 @@ def build_store(items: list[dict], embedder, log=print) -> dict[str, Any]:
     return meta
 
 
-def get_store(embedder_name: str):
+def get_store(embedder_name: str, dim: int):
     """The store to query, only if it was built with the same embedding model."""
     try:
         from app.database import engine
         pg = PgVectorStore(engine)
         m = pg.meta()
-        if m and m.get("embedder") == embedder_name and m.get("items"):
+        if m and m.get("embedder") == embedder_name and m.get("dim") == dim and m.get("items"):
             return pg
     except Exception:
         pass
     mem = MemoryStore()
-    m = mem.meta()
-    if m and m.get("embedder") == embedder_name and mem.ids:
+    if mem.matches(embedder_name, dim):
         return mem
     return None

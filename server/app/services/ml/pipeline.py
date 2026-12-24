@@ -6,7 +6,7 @@ from typing import Any
 
 from app.core.cities import city_path
 from app.services.ml.cell_features import (
-    compute_cell_features, export_csv, load_cells, persist_cell_features, snapshot_timestamp,
+    compute_cell_features, current_aqi_record, export_csv, load_cells, persist_cell_features, snapshot_timestamp,
 )
 from app.services.ml.cell_models import (
     persist_results, run_isolation_forest, run_layer_isolation_forests, run_station_isolation_forest,
@@ -20,10 +20,10 @@ MANIFEST = city_path("surfaces", "manifest.json")
 def _aqi_record() -> dict:
     """The current city's AQI surface record (empty when there is no generated surface)."""
     try:
-        rec = json.loads(MANIFEST.read_text(encoding="utf-8"))["surfaces"].get("aqi") or {}
+        surfaces = json.loads(MANIFEST.read_text(encoding="utf-8"))["surfaces"]
     except Exception:
         return {}
-    return rec if rec.get("available") else {}
+    return current_aqi_record(surfaces)
 
 
 def _aqi_stations() -> list[dict]:

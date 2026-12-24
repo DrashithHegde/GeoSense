@@ -67,6 +67,23 @@ class StationHistoryTests(unittest.TestCase):
         self.assertEqual(days, {})
 
 
+class HistoryImportTests(unittest.TestCase):
+    def test_rejects_csv_cell_ids_missing_from_the_selected_city(self):
+        from app.core.cities import use_city
+        from app.services.history.store import load_cell_csv
+
+        db = mock.Mock()
+        db.execute.return_value.scalars.return_value = [41]
+        with tempfile.TemporaryDirectory() as tmp, use_city("bengaluru"):
+            path = Path(tmp) / "cells_2026-pre.csv"
+            path.write_text("cell_id,ndvi\n41,0.5\n42,0.3\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "1 cell IDs do not exist in the bengaluru grid"):
+                load_cell_csv(db, "2026-pre", path)
+
+        db.execute.assert_called_once()
+        self.assertEqual(db.execute.call_args.args[1], {"city": "bengaluru", "ids": [41, 42]})
+
+
 class HistoryAnalyticsDbTests(unittest.TestCase):
     """Uses the local PostGIS database inside a rolled-back transaction."""
 

@@ -307,7 +307,15 @@ export function AskBox({ lon, lat, focus, suggestions = null }) {
                 ? `AI answer (${answer.llm?.provider}) · checked against this location's data`
                 : answer.mode === "evidence"
                   ? "Answer computed from this location's data"
-                  : "Outside what GeoSense can answer from its data"}
+                  : {
+                      retrieval_unavailable: "Evidence retrieval unavailable",
+                      generation_unavailable: "AI answering temporarily unavailable",
+                      generation_disabled: "AI answering unavailable",
+                      invalid_model_output: "AI response could not be validated",
+                      evidence_rejected: "AI response could not be verified",
+                      insufficient_evidence: "Insufficient evidence",
+                      blocked: "Question could not be accepted",
+                    }[answer.answer_status || answer.mode] || "Outside what GeoSense can answer from its data"}
             </div>
           )}
         </div>

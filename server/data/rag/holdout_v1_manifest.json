@@ -1,0 +1,65 @@
+{
+  "snapshot": {
+    "corpus_sha256": "b64a1db5c95da12319ea0f0b675d587f09d2e4590abb003adf8daa17507f8fc5",
+    "vectors_sha256": "5254005e2a4419982ccf72e288608700f4a097f82629f4245e5bdef0be9917ef",
+    "counts": {
+      "notes": 59,
+      "passages": 2164,
+      "documents": 16
+    },
+    "git_head": "112061abcf7de4d09e53d29e0839c9b415cd112c",
+    "retrieval_files_sha256": {
+      "app/services/rag/retriever.py": "ef5bc0404e0a53f72d080d9b5ae606327bfd8dc000b732ef92a28e4e20ec1ab4",
+      "app/services/rag/embedder.py": "b1cf98b2624b178884492633f3411e51fc5e1f553665a5c173f17d2a8a09e239",
+      "app/services/rag/vector_store.py": "ba63518ee5a8004cbc8ac2c3571e51706ddb03b03f03360aea096413e5f98d01",
+      "app/services/rag/corpus.py": "5ac1efa1bddd272b6b5be86c128127d754e40b20074e57d03865637fd3806b7e",
+      "app/services/rag/corpus_sources.json": "331db21d04edd39464560a819e80ab19e3805d62b07bbdf6fc889840c4aba150",
+      "app/core/cities.py": "592cf63bb6731b91b9bc13d2c569f66a766d90ee5c66ab2a4b420901aa60f6b1"
+    },
+    "embedding": {
+      "model": "BAAI/bge-small-en-v1.5",
+      "snapshot_revision": "aa8f8b060edb00e03bfdd08813a2949946c8ba55",
+      "files_sha256": {
+        "config.json": "13582bcf2effc85b7bf3d3f5532e686bc1c9ce86bb009d10f0ec33cbe92299dd",
+        "model_optimized.onnx": "51f1bd0addd6e859e42c2c8021a5e5461385bb676a649f4b269aa445449f2431",
+        "special_tokens_map.json": "5d5b662e421ea9fac075174bb0688ee0d9431699900b90662acd44b2a350503a",
+        "tokenizer.json": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+        "tokenizer_config.json": "0b29c7bfc889e53b36d9dd3e686dd4300f6525110eaa98c76a5dafceb2029f53"
+      },
+      "dim": 384,
+      "min_cos": 0.62,
+      "query_prefix": "Represent this sentence for searching relevant passages: ",
+      "packages": {
+        "fastembed": "0.9.1",
+        "onnxruntime": "1.32.0",
+        "numpy": "2.3.2",
+        "tokenizers": "0.23.3"
+      }
+    },
+    "ranking": {
+      "bm25_k1": 1.4,
+      "bm25_b": 0.75,
+      "dense_candidates": 60,
+      "rrf_k": 60,
+      "max_per_document": 2,
+      "top_k": 5,
+      "min_score": 0.0,
+      "strict": false,
+      "abstention_gate": {
+        "hybrid": "strict keyword and semantic intersection",
+        "min_score": 0.5
+      },
+      "dense_notes": "in-memory exact cosine",
+      "dense_documents": "pgvector exact cosine",
+      "dense_combined": "pgvector (HNSW, cosine)",
+      "hnsw_ef_search_at_60": 120,
+      "pgvector_version": "0.8.6",
+      "index_definitions": [
+        "CREATE INDEX rag_items_hnsw ON public.rag_items USING hnsw (embedding vector_cosine_ops)",
+        "CREATE UNIQUE INDEX rag_items_pkey ON public.rag_items USING btree (id)"
+      ]
+    }
+  },
+  "dataset_version": "geosense-rag-holdout-v1",
+  "query_set_sha256": "c21e46acda27a4434e4049f75a1ba1f92679d26b5d5cc51f9014b404eac41741"
+}

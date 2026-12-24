@@ -15,7 +15,9 @@ Every endpoint works on the city of the request (?city=, or the city containing 
 from __future__ import annotations
 
 import json
+import logging
 from typing import Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -29,6 +31,7 @@ from app.services.rag.guardrails import AI_SUMMARY_LIMIT, ASK_LIMIT, log_event
 from app.services.rag.llm import active_provider
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 MODELS = {
     "isolation_forest": "isolation_forest_cell_v2",
@@ -113,7 +116,13 @@ async def ask(req: AskRequest, request: Request):
         or get_city(req.city).id
     with use_city(cid):
         analysis = await _analysis(req.lon, req.lat) if req.lon is not None and req.lat is not None else None
-        return await answer_question(req.question, analysis, req.focus, req.intent)
+        trace = {} if logger.isEnabledFor(logging.INFO) else None
+        result = await answer_question(req.question, analysis, req.focus, req.intent, trace=trace)
+        if trace is not None:
+            logger.info("rag_ask request_id=%s city=%s focus=%s status=%s citations=%s trace=%s",
+                        uuid4().hex, cid, req.focus, result.get("answer_status"),
+                        len(result.get("citations", [])), trace)
+        return result
 
 
 @router.get("/ml/summary")

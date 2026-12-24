@@ -48,9 +48,14 @@ def main() -> int:
             from gee.cell_reducer import load_cell_polygons
             from gee.gee_client import initialize_ee
 
+            cells = load_cell_polygons(db)
+            if not cells:
+                from app.core.cities import current_city_id
+
+                city = current_city_id()
+                raise RuntimeError(f"No analytical cells for {city}. Run scripts/generate_spatial_cells.py --city {city} first.")
             initialize_ee()
             region = ee.Geometry.Rectangle(list(get_study_region_bounds()), proj="EPSG:4326", geodesic=False)
-            cells = load_cell_polygons(db)
             meta_path = HISTORY_DIR / "seasons.json"
             metas = json.loads(meta_path.read_text()) if meta_path.exists() else {}
             for s in season_list:

@@ -19,6 +19,48 @@ TREES = ("Tree canopy provides shade and evapotranspiration; parks and street tr
 REFS = "\n".join(f"Author{i}, A. ({2000 + i}). Some title. Journal {i}, 1-10. doi:10.1000/x{i}" for i in range(15))
 
 
+class RetrievalAuditTests(unittest.TestCase):
+    def test_invalid_query_vectors_are_rejected(self):
+        from app.services.rag.vector_store import valid_query_vector
+        self.assertTrue(valid_query_vector(np.array([0.6, 0.8]), 2))
+        for bad in (np.array([1]), np.zeros(2), np.array([1, np.nan])):
+            self.assertFalse(valid_query_vector(bad, 2))
+
+    def test_documents_only_excludes_note_judgments_from_score(self):
+        from app.services.rag import retriever
+        from scripts.eval_rag import evaluate
+
+        with mock.patch.object(retriever, "load_items", return_value=(
+            {"kind": "note", "knowledge_id": "note-a"},
+        )), mock.patch.object(retriever, "retrieve") as retrieve:
+            out = evaluate("bm25", include_passages=True, include_notes=False,
+                           questions=[{"q": "sample", "gold": ["note-a"]}])
+        self.assertEqual(out["no_indexed_gold"], 1)
+        self.assertIsNone(out["exact_item_metrics"])
+        retrieve.assert_not_called()
+
+    def test_subindex_normalization(self):
+        from app.services.rag.retriever import tokenize
+        self.assertEqual(tokenize("sub–indices sub-index"), ["subindex", "subindex"])
+
+    def test_exact_item_recall_counts_multiple_gold_items_and_ignores_duplicates(self):
+        from scripts.eval_rag import query_metrics
+        result = query_metrics(["other", "a", "a"], {"a", "b"}, 5)
+        self.assertEqual(result["recall"], 0.5)
+        self.assertEqual(result["precision"], 0.2)
+        self.assertEqual(result["mrr"], 0.5)
+
+    def test_duplicate_pages_keep_first_citation_and_metadata(self):
+        from app.services.rag import corpus, retriever
+        doc = {"id": "d", "title": "Source", "citation": "Publisher (2024)", "year": 2024,
+               "publisher": "Publisher", "city": "bengaluru", "source_type": "government / official",
+               "urls": ["https://example.org/source"]}
+        passages = corpus.passages_for(doc, [(1, HEAT * 3), (2, HEAT * 3)])
+        self.assertEqual(len(passages), 1)
+        item = retriever._passage_item(passages[0])
+        self.assertEqual((item["page"], item["year"], item["publisher"], item["city"]), (1, 2024, "Publisher", "bengaluru"))
+
+
 def _pdf(path: Path, pages: list[str]) -> None:
     from reportlab.lib.pagesizes import A4
     from reportlab.pdfgen import canvas
@@ -39,14 +81,6 @@ def _pdf(path: Path, pages: list[str]) -> None:
     c.save()
 
 
-try:
-    import reportlab  # noqa: F401  (only needed to build a test PDF)
-    _HAS_REPORTLAB = True
-except ImportError:
-    _HAS_REPORTLAB = False
-
-
-@unittest.skipUnless(_HAS_REPORTLAB, "reportlab not installed (pip install reportlab)")
 class CorpusPipelineTests(unittest.TestCase):
     def test_pages_cleaned_chunked_and_cited_by_page(self):
         from app.services.rag import corpus
@@ -246,6 +280,27 @@ class PlaceNameTests(unittest.TestCase):
             out = pn.place_name(72.97, 19.20, "Thane")
         self.assertEqual(out["label"], "Thane")                  # no token/internet: municipality, never coordinates
         self.assertIn("boundaries", out["source"])
+
+
+class RankingOrderTests(unittest.TestCase):
+    def test_ties_use_item_id_before_cutoff(self):
+        import numpy as np
+        from app.services.rag.retriever import _ranks
+        from app.services.rag.vector_store import MemoryStore
+
+        for ids in (["z", "a"], ["a", "z"]):
+            self.assertEqual(_ranks(dict.fromkeys(ids, 1.0)), {"a": 1, "z": 2})
+            store = MemoryStore.__new__(MemoryStore)
+            store.ids = ids
+            store.vecs = np.array([[1., 0.], [1., 0.]])
+            self.assertEqual(store.search(np.array([1., 0.]), k=1), {"a": 1.0})
+
+    def test_one_hit_is_not_full_recall(self):
+        from scripts.eval_rag import query_metrics
+
+        metrics = query_metrics(["a"], {"a", "b"}, 5)
+        self.assertEqual(metrics["hit_rate"], 1.0)
+        self.assertEqual(metrics["recall"], 0.5)
 
 
 class FactorEvidenceTests(unittest.TestCase):

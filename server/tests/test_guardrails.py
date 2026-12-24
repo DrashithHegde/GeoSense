@@ -124,6 +124,32 @@ class RateLimitTests(unittest.TestCase):
 class WiringTests(unittest.TestCase):
     """answer_question applies the input rail before anything reaches the AI."""
 
+    def test_empty_retrieval_skips_generation(self):
+        from app.services.rag import explainer
+        with mock.patch.object(explainer.retriever, "retrieve", return_value=[]), \
+             mock.patch.object(explainer, "complete_json") as llm, \
+             mock.patch.object(explainer, "ai_enabled", return_value=True):
+            out = asyncio.run(explainer.answer_question("What helps cool a dense neighbourhood?"))
+        llm.assert_not_called()
+        self.assertEqual(out["mode"], "out_of_scope")
+
+    def test_generation_sees_source_metadata_and_cannot_cite_unseen_item(self):
+        from app.services.rag import explainer
+        note = {"knowledge_id": "note-a", "kind": "note", "content": "Trees provide shade.",
+                "title": "Urban trees", "source": "Reviewed source", "year": 2024}
+
+        async def fake(system, user):
+            import json
+            self.assertEqual(json.loads(user)["KNOWLEDGE"][0]["year"], 2024)
+            return {"answer": "Trees provide shade.", "citations": ["unseen"]}, {"provider": "test"}
+
+        with mock.patch.object(explainer.retriever, "retrieve", return_value=[note]), \
+             mock.patch.object(explainer, "complete_json", side_effect=fake), \
+             mock.patch.object(explainer, "ai_enabled", return_value=True):
+            out = asyncio.run(explainer.answer_question("What helps cool a dense neighbourhood?"))
+        self.assertNotEqual(out["mode"], "llm_validated")
+        self.assertEqual(out["citations"], [])
+
     def test_blocked_question_never_reaches_the_ai(self):
         from app.services.rag import explainer
         with mock.patch.object(g, "LOG_PATH", Path(tempfile.mkdtemp()) / "g.jsonl"), \

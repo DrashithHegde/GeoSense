@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -24,6 +25,7 @@ import httpx
 
 from app.core.config import get_settings
 
+logger = logging.getLogger(__name__)
 
 class LLMUnavailable(Exception):
     pass
@@ -129,6 +131,29 @@ def _scrub(message: str) -> str:
     return message
 
 
+def _provider_error_code(response: httpx.Response) -> str:
+    """Capture known structured error codes without recording provider bodies or messages."""
+    try:
+        body = response.json()
+    except ValueError:
+        return "unclassified"
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return "unclassified"
+    known = {
+        "INVALID_ARGUMENT", "FAILED_PRECONDITION", "RESOURCE_EXHAUSTED", "PERMISSION_DENIED",
+        "UNAUTHENTICATED", "NOT_FOUND", "API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED",
+        "RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED", "model_permission_blocked_org",
+        "model_permission_blocked_project", "permissions_error", "invalid_api_key",
+        "rate_limit_exceeded", "insufficient_quota",
+    }
+    for field in ("code", "type", "status"):
+        value = error.get(field)
+        if isinstance(value, str) and value in known:
+            return value
+    return "unclassified"
+
+
 async def complete_json(system: str, user: str, timeout: float = 30.0) -> tuple[dict[str, Any], dict[str, str]]:
     provs = configured_providers()
     if not provs:
@@ -152,6 +177,8 @@ async def complete_json(system: str, user: str, timeout: float = 30.0) -> tuple[
                 return result
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
+                logger.warning("rag_provider_failure provider=%s http_status=%s code=%s retry_after_seconds=%s",
+                               provider, code, _provider_error_code(exc.response), _retry_after(exc.response))
                 if code == 429:
                     wait = _retry_after(exc.response)
                     if attempt == 0 and wait is not None and wait <= _MAX_WAIT_S:
@@ -166,9 +193,11 @@ async def complete_json(system: str, user: str, timeout: float = 30.0) -> tuple[
                 failures.append(f"{provider}: HTTP {code}")
                 break
             except httpx.HTTPError as exc:
+                logger.warning("rag_provider_failure provider=%s transport=%s", provider, type(exc).__name__)
                 failures.append(f"{provider}: {_scrub(type(exc).__name__)}")
                 break
             except (ValueError, KeyError, IndexError, json.JSONDecodeError):
+                logger.warning("rag_provider_failure provider=%s malformed_output", provider)
                 failures.append(f"{provider}: malformed output")
                 break
     raise LLMUnavailable("All AI providers unavailable right now (" + "; ".join(failures) +

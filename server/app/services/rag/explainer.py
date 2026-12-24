@@ -3,7 +3,7 @@
 Layers, in order of authority:
   1. EVIDENCE   exact pixel values + 300 m cell features + persisted model outputs
   2. SIGNALS    deterministic rules over the evidence (always produced)
-  3. KNOWLEDGE  BM25 retrieval from the cited knowledge base
+  3. KNOWLEDGE  hybrid retrieval from the cited knowledge base
   4. LLM        optional rewrite into plain language; rejected if it introduces
                 numbers not in the evidence/knowledge, cites unknown sources or
                 uses causal language. Deterministic text is the fallback.
@@ -1189,7 +1189,9 @@ def flag_claim_problems(text: str, ev: dict) -> list[str]:
 SUMMARY_SYSTEM = (
     "You turn GeoSense's checked findings for one map location into a short plain-English summary for a "
     "non-expert. Use ONLY the FACTS and ASSOCIATED_FACTORS given; add no new facts, numbers, places or advice. "
-    "Copy any number exactly as written. Say something is 'flagged' only if STATUS says it was flagged. Never "
+    "Copy any number exactly as written. A high reading or overall status does not establish a model flag. "
+    "Only describe a flag if MODEL_FLAGS explicitly confirms it for the same layer. If a layer has no flag, "
+    "omit model-flag wording for that layer and describe the measured conditions. Never "
     "claim a cause: use 'associated with' or 'consistent with'. Water Health is a satellite proxy and AQI between "
     "stations is an estimate: never call water clean, polluted, safe or of good/poor quality, and never call air "
     "clean or safe — say 'higher/lower than most water cells' or give the AQI category. Talk only about the "
@@ -1225,7 +1227,9 @@ def _compact_evidence(ev: dict) -> dict:
 
 
 def _kn(passages: list[dict], n: int = 4, chars: int = 700) -> list[dict]:
-    return [{"knowledge_id": p["knowledge_id"], "content": p["content"][:chars]} for p in passages[:n]]
+    return [{"knowledge_id": p["knowledge_id"], "content": p["content"][:chars],
+             **{key: p.get(key) for key in ("title", "source", "doc_id", "page", "year", "publisher")}}
+            for p in passages[:n]]
 
 
 def _factor_evidence(f: dict, city: str | None) -> dict | None:
@@ -1329,6 +1333,7 @@ async def explain_point(analysis: dict, use_llm: bool = True, focus: str | None 
         "citations": [{"knowledge_id": p["knowledge_id"], "title": p["title"], "source": p["source"],
                        "url": p.get("url"), "score": p.get("score"), "kind": p.get("kind", "note"),
                        "page": p.get("page"), "source_type": p.get("source_type"),
+                       "doc_id": p.get("doc_id"), "year": p.get("year"), "publisher": p.get("publisher"),
                        "excerpt": (p["content"][:280] + "…") if p.get("kind") == "passage" else None}
                       for p in passages],
         "generation": {"mode": "deterministic", "llm": None, "warnings": []},
@@ -1351,6 +1356,7 @@ async def explain_point(analysis: dict, use_llm: bool = True, focus: str | None 
             if r.get("here") and r["here"]["verdict"] != "about typical"][:1]
     user = json.dumps({
         "FOCUS_LAYER": FOCUS_LABEL.get(focus or "", "all layers"),
+        "MODEL_FLAGS": _layer_flagged(ev),
         "STATUS": {"anomaly": "flagged by at least one model", "elevated": "elevated but not flagged as an outlier",
                    "notice": "notable but not flagged", "inlier": "nothing unusual"}[cls],
         "FACTS": facts, "ASSOCIATED_FACTORS": why,
@@ -1604,7 +1610,9 @@ QA_SYSTEM = (
     "contradict (e.g. 'why is it low' when it is high), say so politely and give the actual situation. Say a model "
     "'flags' something only if the FACTS say so. Never claim a cause ('associated with' is fine). Never call water "
     "clean, polluted, safe or of good/poor quality, or air clean or safe. If the question cannot be answered from "
-    "these inputs, set answer to exactly OUT_OF_SCOPE. Return JSON only."
+    "these inputs, abstain. Cite only knowledge IDs that support the answer. Scientific context cannot establish "
+    "a measurement at this location. Qualify interpretations and distinguish them from observations. "
+    "When abstaining, set answer to exactly OUT_OF_SCOPE. Return JSON only."
 )
 
 
@@ -1614,12 +1622,44 @@ def _cites(ids) -> list[dict]:
         d = retriever.get(kid)
         if d:
             out.append({"knowledge_id": d["knowledge_id"], "title": d["title"], "source": d["source"], "url": d.get("url"),
-                        "kind": d.get("kind", "note"), "page": d.get("page"), "source_type": d.get("source_type")})
+                        "kind": d.get("kind", "note"), "page": d.get("page"), "source_type": d.get("source_type"),
+                        "doc_id": d.get("doc_id"), "year": d.get("year"), "publisher": d.get("publisher")})
     return out
 
 
+def _support_problems(answer, citations, passages, local_text):
+    """Conservative lexical and numeric checks, not a semantic entailment model."""
+    def terms(text):
+        return set(retriever.tokenize(text)) - {"may", "could", "here", "location", "area", "site"}
+
+    cited = {p["knowledge_id"]: p["content"] for p in passages if p["knowledge_id"] in citations}
+    issues = []
+    used = set()
+    for claim in re.split(r"(?<=[.!?])\s+|[\n;]+", answer):
+        words = terms(claim)
+        if not words:
+            continue
+        local = re.search(r"\b(here|currently|today|this (?:area|site|location|point|zone)|at this spot)\b", claim, re.I)
+        def matches(body):
+            for sentence in re.split(r"(?<=[.!?])\s+|[\n;]+", body):
+                negation = r"\b(?:not|no|never|cannot|without)\b"
+                if (len(words & terms(sentence)) >= min(2, len(words))
+                        and _numbers(claim) <= _numbers(sentence)
+                        and bool(re.search(negation, claim, re.I)) == bool(re.search(negation, sentence, re.I))):
+                    return True
+            return False
+
+        matching = {kid for kid, body in cited.items() if matches(body)}
+        used.update(matching)
+        if not matches(local_text) and (local or not matching):
+            issues.append("Claim lacks matching evidence")
+    if set(citations) - used:
+        issues.append("Citation does not support a claim")
+    return issues
+
+
 async def answer_question(question: str, analysis: dict | None = None, focus: str | None = None,
-                          intent: str | None = None) -> dict[str, Any]:
+                          intent: str | None = None, *, trace: dict | None = None) -> dict[str, Any]:
     """Ask GeoSense.
 
     * Suggested questions (intent given) are answered by rules from this spot's own data — always consistent.
@@ -1628,26 +1668,57 @@ async def answer_question(question: str, analysis: dict | None = None, focus: st
     """
     ev = build_evidence(analysis) if analysis else None
     signals = focus_order(derive_signals(ev), focus) if ev else []
-    suggestions = suggested_questions(ev, focus) if ev else []
 
     # input rail (typed questions only; suggested questions are fixed text from the app)
     if not intent:
         verdict = check_question(question)
         if not verdict.allowed:
             return {"answer": verdict.message, "mode": "guardrail", "guardrail": verdict.category, "intent": None,
-                    "citations": [], "warnings": []}
+                    "answer_status": "blocked", "citations": [], "warnings": []}
 
     if ev and intent:
         text, kb = intent_answer(intent, ev, signals, focus)
-        return {"answer": text, "mode": "evidence", "intent": intent, "citations": _cites(kb), "warnings": []}
+        return {"answer": text, "mode": "evidence", "answer_status": "answered", "intent": intent,
+                "citations": _cites(kb), "warnings": []}
 
     matched = match_intent(question, ev, focus) if ev else None
     data_text, data_kb = intent_answer(matched, ev, signals, focus) if matched else (None, [])
+    failure_status = "generation_disabled"
+    fallback_message = "AI answering is unavailable for this question."
 
     if ai_enabled():
         # retrieval rail: retrieved text is data, never instructions
-        passages = sanitize_passages(retriever.retrieve(question, k=4, city=get_city().id,
-                                                        must_include=list(data_kb)))
+        retrieval_failed = False
+        if trace is None:
+            trace = {}
+        try:
+            hits = retriever.retrieve(question, k=4, city=get_city().id, must_include=list(data_kb), trace=trace)
+            # Keep the strongest ranked hit and reserve space for the matched local intent's references.
+            clean = sanitize_passages(hits, question=question)
+            selected = {p["knowledge_id"] for p in clean[:1]}
+            for p in clean:
+                if len(selected) < 4 and p["knowledge_id"] in data_kb:
+                    selected.add(p["knowledge_id"])
+            for p in clean:
+                if len(selected) < 4:
+                    selected.add(p["knowledge_id"])
+            passages = [p for p in clean if p["knowledge_id"] in selected]
+            trace.update(context_omitted=len(clean) - len(passages))
+        except Exception:
+            retrieval_failed = True
+            passages = []
+        if retrieval_failed:
+            return {"answer": data_text or "Evidence retrieval is temporarily unavailable.",
+                    "mode": "evidence" if data_text else "retrieval_unavailable", "answer_status": "retrieval_unavailable",
+                    "intent": matched,
+                    "citations": _cites(data_kb) if data_text else [],
+                    "warnings": ["Evidence retrieval failed."]}
+        if not passages and not signals and not data_text:
+            return {"answer": "No relevant evidence was found for this question.", "mode": "out_of_scope",
+                    "answer_status": "insufficient_evidence", "intent": None, "citations": [],
+                    "warnings": ["Retrieval found no usable evidence."]}
+        if trace is not None:
+            trace.update(evidence_ids=[p["knowledge_id"] for p in passages], generation_attempted=True)
         user = json.dumps({
             "QUESTION": question, "FOCUS_LAYER": FOCUS_LABEL.get(focus or "", "all layers"),
             "FACTS": [x["text"] for x in signals[:8]], "DATA_ANSWER": data_text,
@@ -1656,32 +1727,66 @@ async def answer_question(question: str, analysis: dict | None = None, focus: st
         }, ensure_ascii=False, default=str)
         try:
             out, meta = await complete_json(QA_SYSTEM.replace("{region}", get_city().region_label), user)
+            if trace is not None:
+                trace.update(provider=meta.get("provider"), model=meta.get("model"))
             # output rail: strict schema (Pydantic) + secrets/links/markup scan
             parsed, schema_problems = parse_output(AnswerOut, out)
             ans = parsed.answer if parsed else ""
             if schema_problems:
+                failure_status = "invalid_model_output"
+                fallback_message = "The generated answer could not be validated."
                 warn = "AI answer not shown (failed the output check)."
             elif ans and ans != "OUT_OF_SCOPE":
-                allowed = json.dumps(ev, default=str) + " " + (data_text or "") + " " + \
-                    " ".join(x["text"] for x in signals) + " " + " ".join(p["content"] for p in passages)
-                problems = validate_llm({"answer": ans}, allowed, {p["knowledge_id"] for p in passages}, ev)
+                local_text = (data_text or "") + " " + " ".join(x["text"] for x in signals[:8])
+                allowed = local_text + " " + " ".join(
+                    p["content"] for p in passages if p["knowledge_id"] in parsed.citations)
+                problems = validate_llm({"answer": ans, "citations": parsed.citations}, allowed,
+                                        {p["knowledge_id"] for p in passages}, ev)
+                problems.extend(_support_problems(ans, parsed.citations, passages, local_text))
+                if not signals and not data_text and not parsed.citations:
+                    problems.append("Knowledge answers require a citation")
                 if not problems:
                     used = [c for c in parsed.citations if c in {p["knowledge_id"] for p in passages}]
-                    return {"answer": ans, "mode": "llm_validated", "llm": meta, "intent": matched,
-                            "citations": _cites(used or data_kb or [p["knowledge_id"] for p in passages[:2]]),
-                            "warnings": []}
+                    return {"answer": ans, "mode": "llm_validated", "answer_status": "answered", "llm": meta,
+                            "intent": matched, "citations": _cites(used),
+                            "warnings": ["Dense retrieval unavailable. Used BM25 only."]
+                            if trace.get("fallback_reason") else []}
+                failure_status = "evidence_rejected"
+                fallback_message = "The generated answer could not be verified against the available evidence."
                 warn = "AI answer not shown (failed the evidence check)."
             else:
+                failure_status = "insufficient_evidence" if ans == "OUT_OF_SCOPE" else "invalid_model_output"
+                fallback_message = ("The available evidence could not answer this question." if ans == "OUT_OF_SCOPE"
+                                    else "The generated answer could not be validated.")
                 warn = "AI could not answer this from the available data."
-        except LLMUnavailable as exc:
-            warn = str(exc)
+        except LLMUnavailable:
+            failure_status = "generation_unavailable"
+            fallback_message = "AI answering is temporarily unavailable."
+            warn = "AI generation is temporarily unavailable."
     else:
-        warn = "AI off — answered from this location's data."
+        from app.core.config import get_settings
+
+        if get_settings().ai_mode.lower() != "off" and active_provider() is None:
+            failure_status = "generation_unavailable"
+            fallback_message = "AI answering is temporarily unavailable."
+            warn = "AI generation is temporarily unavailable."
+        else:
+            warn = "AI off — answered from this location's data."
+        if ev and not data_text:
+            # No local intent matched. Keep the location-mode contract separate
+            # from the provider status consumed by the Ask panel.
+            disabled = failure_status == "generation_disabled"
+            return {"answer": ("I can only answer questions about this location's data and the cited knowledge base."
+                               if disabled else fallback_message),
+                    "mode": "out_of_scope", "answer_status": failure_status,
+                    "intent": None, "citations": [], "warnings": [] if disabled else [warn]}
 
     if data_text:
-        return {"answer": data_text, "mode": "evidence", "intent": matched, "citations": _cites(data_kb),
+        return {"answer": data_text, "mode": "evidence", "answer_status": failure_status, "intent": matched,
+                "citations": _cites(data_kb),
                 "warnings": [warn] if warn and "off" not in warn else []}
-    tips = "; ".join(f"“{x['q']}”" for x in suggestions) if suggestions else "questions about a clicked location"
-    return {"answer": "I can only answer questions about this location's data and the cited knowledge base. "
-                      f"Try: {tips}", "mode": "out_of_scope", "intent": None, "citations": [],
+    return {"answer": fallback_message,
+            "mode": "out_of_scope" if failure_status == "insufficient_evidence" else failure_status,
+            "answer_status": failure_status,
+            "intent": None, "citations": [],
             "warnings": [warn] if warn and "off" not in warn else []}

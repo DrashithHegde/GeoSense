@@ -2,11 +2,33 @@
  "description": "Authoritative documents ingested into the GeoSense RAG store (passages with page numbers). Each entry: full citation, where to download it (first working URL is used), and which curated knowledge notes it supports (used by the retrieval evaluation). Only official reports and openly accessible papers are listed.",
  "documents": [
   {
+   "id": "usgs_aster_ged_lst_gaps",
+   "type": "html",
+   "source_type": "government / official",
+   "publisher": "U.S. Geological Survey",
+   "title": "Landsat Collection 2 surface temperature gaps from missing ASTER GED",
+   "citation": "U.S. Geological Survey. Landsat Collection 2 Surface Temperature data gaps due to missing ASTER GED.",
+   "urls": ["https://www.usgs.gov/landsat-missions/landsat-collection-2-surface-temperature-data-gaps-due-missing-aster-ged"],
+   "supports": []
+  },
+  {
+   "id": "who_aqg_questions_answers_2021",
+   "type": "html",
+   "source_type": "government / official",
+   "publisher": "World Health Organization",
+   "title": "WHO Global Air Quality Guidelines questions and answers",
+   "citation": "World Health Organization (2021). WHO Global Air Quality Guidelines: questions and answers.",
+   "year": 2021,
+   "urls": ["https://www.who.int/news-room/questions-and-answers/item/who-global-air-quality-guidelines"],
+   "supports": []
+  },
+  {
    "id": "cpcb_naqi_2014",
    "type": "pdf",
    "source_type": "government / official",
    "citation": "Central Pollution Control Board (2014). National Air Quality Index. Control of Urban Pollution Series CUPS/82/2014-15. CPCB, New Delhi.",
    "title": "National Air Quality Index (CPCB, 2014)",
+   "publisher": "Central Pollution Control Board",
    "year": 2014,
    "urls": [
     "https://theasthmafiles.org/sites/default/files/artifacts/media/pdf/final_report_of_cpcb_on_air_quality_index_2014-15.pdf",
@@ -21,6 +43,7 @@
   },
   {
    "id": "who_aqg_2021",
+   "publisher": "World Health Organization",
    "type": "pdf",
    "source_type": "government / official",
    "citation": "World Health Organization (2021). WHO global air quality guidelines: particulate matter (PM2.5 and PM10), ozone, nitrogen dioxide, sulfur dioxide and carbon monoxide. WHO, Geneva. ISBN 9789240034228.",
@@ -37,15 +60,17 @@
   },
   {
    "id": "who_aqg_2021_summary",
+   "publisher": "World Health Organization",
    "type": "pdf",
    "source_type": "government / official",
    "citation": "World Health Organization (2021). WHO global air quality guidelines — Executive summary. WHO, Geneva.",
    "title": "WHO Global Air Quality Guidelines — Executive summary (2021)",
    "year": 2021,
    "urls": [
+    "https://iris.who.int/bitstream/handle/10665/345334/9789240034433-eng.pdf",
     "https://archiv.szu.cz/uploads/documents/chzp/ovzdusi/who_guidelines/WHO_guidelines_ambient_air_2021_summary_aj.pdf"
    ],
-   "landing": "https://iris.who.int/handle/10665/345329",
+   "landing": "https://www.who.int/publications/i/item/9789240034433",
    "supports": [
     "pollutant_signatures",
     "aqi_health_statements"
@@ -70,6 +95,7 @@
   },
   {
    "id": "mcap_2022",
+   "city": "mumbai",
    "type": "pdf",
    "source_type": "government / official",
    "citation": "Brihanmumbai Municipal Corporation (2022). Mumbai Climate Action Plan 2022. BMC, Mumbai.",
@@ -256,16 +282,17 @@
   },
   {
    "id": "usgs_landsat_c2l2_guide",
+   "publisher": "U.S. Geological Survey",
    "type": "pdf",
    "source_type": "dataset / product documentation",
    "citation": "U.S. Geological Survey. Landsat 8-9 Collection 2 (C2) Level 2 Science Product (L2SP) Guide, LSDS-1619, version 6. USGS EROS, Sioux Falls.",
    "title": "Landsat 8-9 Collection 2 Level-2 Science Product Guide (USGS)",
-   "year": null,
+   "year": 2024,
    "urls": [
     "https://d9-wret.s3.us-west-2.amazonaws.com/assets/palladium/production/s3fs-public/media/files/LSDS-1619_Landsat8-9-Collection2-Level2-Science-Product-Guide-v6.pdf",
     "https://uodsci.github.io/ds435/slides/resources/LSDS-1619_Landsat8-9-Collection2-Level2-Science-Product-Guide-v6.pdf"
    ],
-   "landing": "https://www.usgs.gov/landsat-missions/landsat-collection-2-level-2-science-products",
+   "landing": "https://www.usgs.gov/media/files/landsat-8-9-collection-2-level-2-science-product-guide",
    "supports": [
     "landsat_lst",
     "cloud_gaps",
